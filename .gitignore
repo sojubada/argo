@@ -5,3 +5,7 @@ Applications
 rust/target/
 rust/**/target/
 rust/lib/
+
+# Xcode 개인 설정
+xcuserdata/
+*.xcuserstate
