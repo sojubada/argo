@@ -70,10 +70,7 @@ enum ArgoPDFNight {
 
     /// 낮 그림을 받아 밤 그림을 돌려준다.
     static func render(day: UIImage, slots: [Slot]) -> UIImage {
-        guard let dayCG = day.cgImage, let nightCG = recolor(dayCG) else {
-            ArgoDiag.log("night", "색 변환 실패 — 낮 그림 그대로")
-            return day
-        }
+        guard let dayCG = day.cgImage else { return day }
         let scale = day.scale
         let size = day.size
 
@@ -109,6 +106,17 @@ enum ArgoPDFNight {
         ArgoDiag.log("night", "쪽 \(slots.count) · 어두운 쪽 \(darkPages) · 되돌린 그림 \(photos.count) "
                             + "· 종이로 본 그림 \(paperLike) · 작은 그림 \(tiny)")
 
+        // 모든 쪽이 원래 어두우면 색 변환(4K 전체, 약 96MB)을 아예 하지 않는다 —
+        // 어두운 테마 문서를 열 때마다 만들어 놓고 통째로 덮어쓰던 일이었다.
+        if !slots.isEmpty && darkPages == slots.count {
+            ArgoDiag.log("night", "모든 쪽이 어두움 — 색 변환 생략")
+            return day
+        }
+
+        guard let nightCG = recolor(dayCG) else {
+            ArgoDiag.log("night", "색 변환 실패 — 낮 그림 그대로")
+            return day
+        }
         let nightImage = UIImage(cgImage: nightCG, scale: scale, orientation: .up)
         // 되돌릴 것이 없으면 그림 한 장을 더 만들지 않는다 (메모리).
         if keep.isEmpty && photos.isEmpty { return nightImage }

@@ -24,15 +24,44 @@ static LAST_PANIC: Mutex<String> = Mutex::new(String::new());
 /// 읽는다. 어딘가에서 범위를 벗어나는 것은 시간문제다. 그때 앱이 죽는
 /// 대신 코드를 돌려주면, Swift 가 조용히 기존 뷰어로 되돌아간다.
 fn guard<F: FnOnce() -> c_int + panic::UnwindSafe>(work: F) -> c_int {
-    let previous = panic::take_hook();
-    panic::set_hook(Box::new(|info| {
-        if let Ok(mut slot) = LAST_PANIC.lock() {
-            *slot = info.to_string();
-        }
-    }));
-    let outcome = panic::catch_unwind(work);
-    panic::set_hook(previous);
-    outcome.unwrap_or(ARGOCONV_PANICKED)
+    ensure_panic_hook();
+    panic::catch_unwind(work).unwrap_or(ARGOCONV_PANICKED)
+}
+
+static PANIC_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// 패닉 훅은 프로세스 전체에 하나뿐이다. 변환할 때마다 갈아 끼우면 동시에 도는 변환끼리
+/// 서로의 훅을 덮거나 되돌려 놓을 수 있어, 처음 한 번만 단다. 메시지는 기록만 하고(락을
+/// 기다리지 않는다 — 패닉 도중에 막히면 안 된다), 원래 훅도 이어서 부른다.
+fn ensure_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if let Ok(mut slot) = LAST_PANIC.try_lock() {
+                *slot = info.to_string();
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// UTF-8 글자 경계를 지켜 버퍼에 복사한다. 바이트로 자르면 한글(3바이트)이 끝에서 잘려
+/// Swift 의 UTF-8 해석이 통째로 실패해 메시지가 사라졌다.
+///
+/// # Safety
+/// `buffer`/`cap` 은 쓸 수 있는 버퍼여야 한다.
+unsafe fn copy_utf8_to_buffer(text: &str, buffer: *mut u8, cap: usize) -> usize {
+    if buffer.is_null() || cap == 0 || text.is_empty() {
+        return 0;
+    }
+    let mut n = text.len().min(cap);
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, n);
+    }
+    n
 }
 
 /// 마지막 패닉 메시지를 버퍼에 담는다. 담은 바이트 수를 돌려준다.
@@ -41,16 +70,10 @@ fn guard<F: FnOnce() -> c_int + panic::UnwindSafe>(work: F) -> c_int {
 /// `buffer`/`cap` 은 쓸 수 있는 버퍼여야 한다.
 #[no_mangle]
 pub unsafe extern "C" fn argoconv_last_error(buffer: *mut u8, cap: usize) -> usize {
-    if buffer.is_null() || cap == 0 {
-        return 0;
-    }
     let Ok(message) = LAST_PANIC.lock() else {
         return 0;
     };
-    let bytes = message.as_bytes();
-    let n = bytes.len().min(cap);
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, n);
-    n
+    copy_utf8_to_buffer(&message, buffer, cap)
 }
 
 use std::os::raw::{c_char, c_int};
@@ -71,16 +94,10 @@ pub(crate) static LAST_USER_NOTICE: Mutex<String> = Mutex::new(String::new());
 /// `buffer`/`cap` 은 쓸 수 있는 버퍼여야 한다.
 #[no_mangle]
 pub unsafe extern "C" fn argoconv_last_user_notice(buffer: *mut u8, cap: usize) -> usize {
-    if buffer.is_null() || cap == 0 {
-        return 0;
-    }
     let Ok(line) = LAST_USER_NOTICE.lock() else {
         return 0;
     };
-    let bytes = line.as_bytes();
-    let n = bytes.len().min(cap);
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, n);
-    n
+    copy_utf8_to_buffer(&line, buffer, cap)
 }
 
 pub(crate) fn note(line: String) {
@@ -118,16 +135,10 @@ pub(crate) fn clear_note() {
 /// `buffer`/`cap` 은 쓸 수 있는 버퍼여야 한다.
 #[no_mangle]
 pub unsafe extern "C" fn argoconv_last_note(buffer: *mut u8, cap: usize) -> usize {
-    if buffer.is_null() || cap == 0 {
-        return 0;
-    }
     let Ok(line) = LAST_NOTE.lock() else {
         return 0;
     };
-    let bytes = line.as_bytes();
-    let n = bytes.len().min(cap);
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, n);
-    n
+    copy_utf8_to_buffer(&line, buffer, cap)
 }
 
 /// 0 성공. 음수는 실패 이유.
@@ -160,7 +171,7 @@ pub unsafe extern "C" fn argoconv_register_font(
     if let Ok(mut fonts) = hwp::SVG_FONTS.lock() {
         // 같은 파일을 여러 이름(굵게·별칭)으로 넣으므로 한 번만 담는다.
         if !fonts.iter().any(|f| f.len() == bytes.len() && f[..f.len().min(4096)] == bytes[..bytes.len().min(4096)]) {
-            fonts.push(bytes.clone());
+            fonts.push(std::sync::Arc::new(bytes.clone()));
         }
     }
     minipdf::register_font(name.to_owned(), bytes);
@@ -209,6 +220,7 @@ pub unsafe extern "C" fn argoconv_to_pdf(
     let (out_ptr, out_size) = (out, out_len);
     // 발표 문서는 새 렌더러(SVG 경로)로 먼저 그린다. 실패하면 예전 변환기로.
     // 끄려면 Cargo.toml 의 default 에서 "slides" 를 빼고 짓는다 (예전 변환기만 쓴다).
+    ensure_panic_hook();
     #[cfg(feature = "slides")]
     if slides::is_presentation_zip(bytes) || slides::ppt::is_ppt(bytes) {
         let attempt = panic::catch_unwind(panic::AssertUnwindSafe(|| {

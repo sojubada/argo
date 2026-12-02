@@ -109,7 +109,7 @@ impl Pf {
     }
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 struct Cf {
     bold: Option<bool>,
     italic: Option<bool>,
@@ -358,7 +358,8 @@ fn read_text_records<'a>(recs: &[Rec<'a>]) -> Vec<TextBlock<'a>> {
             }
             0x0FA8 => {
                 if let Some(b) = out.last_mut() {
-                    b.text = r.data.iter().map(|&c| c as u16).collect();
+                    // 1바이트 글자는 윈도 CP1252 다 — 0x80..0x9F 에 따옴표·글머리표·줄표가 있다.
+                    b.text = r.data.iter().map(|&c| cp1252(c)).collect();
                 }
             }
             0x0FA1 => {
@@ -939,7 +940,7 @@ impl<'a> Ctx<'a> {
                 let mut fields = false;
                 while j < pos {
                     let cf_j = char_at(j);
-                    if format!("{:?}", cf_j) != format!("{:?}", cf_here) {
+                    if cf_j != cf_here {
                         break;
                     }
                     if slide_no_field && block.slide_num_at.contains(&j) {
@@ -1128,7 +1129,11 @@ impl Map {
 
 impl<'a> Ctx<'a> {
     /// spgrContainer 하나를 XML 로 (맨 위면 top=true).
-    fn group(&mut self, spgr: &Rec<'_>, top: bool, map: Map, skip_placeholders: bool, out: &mut Drawn, background: &mut Option<String>) {
+    fn group(&mut self, spgr: &Rec<'_>, top: bool, map: Map, skip_placeholders: bool, out: &mut Drawn, background: &mut Option<String>, depth: u8) {
+        // 손상·악의적 파일의 깊은 중첩이 보조 스레드 스택(작다)을 넘지 않게 한다.
+        if depth > 32 {
+            return;
+        }
         let items = children(spgr.data);
         let mut first = true;
         for it in items {
@@ -1174,7 +1179,7 @@ impl<'a> Ctx<'a> {
                     let sx = a.w / (cr - cl).max(1) as f64;
                     let sy = a.h / (cb - ct).max(1) as f64;
                     let inner = Map { ox: a.x - cl as f64 * sx, oy: a.y - ct as f64 * sy, sx, sy };
-                    self.group(&it, false, inner, skip_placeholders, out, background);
+                    self.group(&it, false, inner, skip_placeholders, out, background, depth + 1);
                     out.xml.push_str("</p:grpSp>");
                 }
                 _ => {}
@@ -1348,6 +1353,19 @@ fn xfrm_attrs(rot: f64, flags: u32) -> String {
     s
 }
 
+/// 윈도 CP1252 한 바이트 → UTF-16. 0x80..=0x9F 만 라틴-1 과 다르다.
+fn cp1252(b: u8) -> u16 {
+    match b {
+        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E, 0x85 => 0x2026,
+        0x86 => 0x2020, 0x87 => 0x2021, 0x88 => 0x02C6, 0x89 => 0x2030, 0x8A => 0x0160,
+        0x8B => 0x2039, 0x8C => 0x0152, 0x8E => 0x017D, 0x91 => 0x2018, 0x92 => 0x2019,
+        0x93 => 0x201C, 0x94 => 0x201D, 0x95 => 0x2022, 0x96 => 0x2013, 0x97 => 0x2014,
+        0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161, 0x9B => 0x203A, 0x9C => 0x0153,
+        0x9E => 0x017E, 0x9F => 0x0178,
+        _ => b as u16,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 그림 창고
 
@@ -1364,7 +1382,8 @@ fn read_blip(rec: &Rec<'_>) -> Option<(Vec<u8>, &'static str)> {
             let data = if compressed {
                 let mut d = flate2::read::ZlibDecoder::new(body);
                 let mut v = Vec::with_capacity(cb_size.min(64 << 20));
-                d.read_to_end(&mut v).ok()?;
+                // 압축 폭탄 방지: 실제로 풀리는 크기에도 상한을 건다(앞의 용량은 힌트일 뿐이다).
+                (&mut d).take(64 << 20).read_to_end(&mut v).ok()?;
                 v
             } else {
                 body.to_vec()
@@ -1417,6 +1436,8 @@ fn read_bstore(doc: &[Rec<'_>], pictures: &[u8]) -> Vec<Option<(Vec<u8>, &'stati
     let Some(group) = doc.iter().find(|r| r.kind == 0x040B) else { return out };
     let Some(dgg) = find(group.data, 0xF000) else { return out };
     let Some(store) = find(dgg.data, 0xF001) else { return out };
+    // 그림 전체가 풀린 크기의 합에도 상한을 둔다(작은 압축 그림 수천 개로 메모리를 채우는 것 방지).
+    let mut total: usize = 0;
     for bse in children(store.data) {
         if bse.kind != 0xF007 {
             out.push(None);
@@ -1434,6 +1455,12 @@ fn read_bstore(doc: &[Rec<'_>], pictures: &[u8]) -> Vec<Option<(Vec<u8>, &'stati
         if blip.is_none() && bse.data.len() > 36 + cb_name + 8 {
             if let Some(r) = rec_at(bse.data, 36 + cb_name) {
                 blip = read_blip(&r);
+            }
+        }
+        if let Some((bytes, _)) = &blip {
+            total = total.saturating_add(bytes.len());
+            if total > (192 << 20) {
+                blip = None;
             }
         }
         out.push(blip);
@@ -1666,7 +1693,7 @@ fn to_package(bytes: &[u8]) -> Result<Package, String> {
             if let Some(dg) = recs.iter().find(|r| r.kind == 0x040C).and_then(|d| find(d.data, 0xF002)) {
                 for item in children(dg.data) {
                     match item.kind {
-                        0xF003 => ctx.group(&item, true, Map::TOP, true, &mut drawn, &mut background),
+                        0xF003 => ctx.group(&item, true, Map::TOP, true, &mut drawn, &mut background, 0),
                         0xF004 => ctx.shape(&item, true, Map::TOP, true, &mut drawn, &mut background),
                         _ => {}
                     }
@@ -1752,7 +1779,7 @@ fn to_package(bytes: &[u8]) -> Result<Package, String> {
         if let Some(dg) = recs.iter().find(|r| r.kind == 0x040C).and_then(|d| find(d.data, 0xF002)) {
             for item in children(dg.data) {
                 match item.kind {
-                    0xF003 => ctx.group(&item, true, Map::TOP, false, &mut drawn, &mut background),
+                    0xF003 => ctx.group(&item, true, Map::TOP, false, &mut drawn, &mut background, 0),
                     0xF004 => ctx.shape(&item, true, Map::TOP, false, &mut drawn, &mut background),
                     _ => {}
                 }

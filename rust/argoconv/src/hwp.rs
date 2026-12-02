@@ -17,7 +17,8 @@ use crate::{guard, ARGOCONV_BAD_ARGS, ARGOCONV_CONVERT_FAILED, ARGOCONV_OK};
 
 /// SVG 안의 글자를 그리려면 usvg 쪽에도 폰트가 있어야 합니다.
 /// minipdf 에 넘긴 것과 같은 바이트를 여기에도 쌓아 둡니다.
-pub(crate) static SVG_FONTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Arc 로 담아 변환할 때마다 수십 MB 를 복사하지 않고 같은 바이트를 나눠 쓴다.
+pub(crate) static SVG_FONTS: Mutex<Vec<std::sync::Arc<Vec<u8>>>> = Mutex::new(Vec::new());
 
 fn font_options() -> usvg::Options<'static> {
     let mut options = usvg::Options::default();
@@ -25,7 +26,7 @@ fn font_options() -> usvg::Options<'static> {
         let db = options.fontdb_mut();
         if let Ok(fonts) = SVG_FONTS.lock() {
             for bytes in fonts.iter() {
-                db.load_font_data(bytes.clone());
+                db.load_font_source(usvg::fontdb::Source::Binary(bytes.clone()));
             }
         }
         // 한글 문서가 지정한 글꼴이 기기에 없을 때 돌아갈 자리입니다.

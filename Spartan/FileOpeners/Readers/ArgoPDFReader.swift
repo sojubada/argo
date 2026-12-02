@@ -295,6 +295,13 @@ final class ArgoPDFReaderController: UIViewController {
         return toolbarInteractive ? [toolbar] : [canvas]
     }
 
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        // 미리 그려 둔 쪽부터 놓는다. 지금 보이는 그림은 화면이 쥐고 있다.
+        pageCache.removeAllObjects()
+        ArgoDiag.log("memory", "메모리 경고 — 그려 둔 쪽 비움")
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         ArgoDiag.log("appear", "canvas focusable=\(canvas.canBecomeFocused) "
@@ -346,37 +353,188 @@ final class ArgoPDFReaderController: UIViewController {
     ///
     /// 표지는 혼자 선다 — (1), (2,3), (4,5) … 실제 책이 그렇게 펼쳐지고,
     /// 스캔한 만화·그림책은 1쪽이 표지인 경우가 대부분이다.
-    private func pagesForCurrentView() -> [Int] {
-        guard fitMode.isSpread else { return [currentPage] }
+    private func pagesForCurrentView() -> [Int] { pagesFor(page: currentPage) }
+
+    /// 그 쪽이 든 묶음. 두 쪽 모드면 (1,2) (3,4) … 한 쌍이다.
+    private func pagesFor(page: Int, mode: PDFFitMode? = nil) -> [Int] {
+        guard (mode ?? fitMode).isSpread else { return [page] }
         // 1-2, 3-4 로 묶는다. 표지를 혼자 두는 방식도 있지만, 그러면 첫 쪽에서
         // 세로 맞춤과 똑같이 보여서 두 쪽으로 바꾼 것이 티가 나지 않는다.
-        let left = currentPage % 2 == 1 ? currentPage : currentPage - 1
+        let left = page % 2 == 1 ? page : page - 1
         let right = left + 1
         return right <= pageCount ? [left, right] : [left]
     }
 
-    /// 쪽(또는 펼침면)을 화면 크기에 맞춰 그린다.
+    // MARK: 쪽 그리기 — 뒷 스레드
+
+    /// 마지막으로 화면에 올린 그림의 조건. 이게 그대로면 다시 그릴 이유가 없다.
+    private var lastRenderKey: String = ""
+
+    /// 그림은 전용 뒷 큐 하나에서 그린다. 4K 한 장(수천만 화소)을 앞 스레드에서 그리면
+    /// 그동안 리모컨 입력이 멈췄다. 한 장씩만 그리므로 메모리도 겹치지 않는다.
+    private let renderQueue = DispatchQueue(label: "argo.pdf.render", qos: .userInitiated)
+
+    /// 그려 둔 쪽. 4K 한 장이 최대 96MB 라서 개수가 아니라 무게로 한도를 둔다.
+    private let pageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 120 * 1024 * 1024
+        c.countLimit = 3
+        return c
+    }()
+
+    /// 지금 보여 달라고 한 그림. 앞 스레드가 쓰고 뒷 스레드가 읽는다 — 연타하면 앞 요청은 건너뛴다.
+    private final class RenderWanted {
+        private let lock = NSLock()
+        private var key = ""
+        private var stamp = 0
+        func set(_ k: String) {
+            lock.lock(); defer { lock.unlock() }
+            if k != key { key = k; stamp += 1 }
+        }
+        func snapshot() -> (key: String, stamp: Int) {
+            lock.lock(); defer { lock.unlock() }
+            return (key, stamp)
+        }
+    }
+    private let wanted = RenderWanted()
+    /// 그리는 중인(큐에 들어간) 그림. 앞 스레드 전용 — 레이아웃이 거듭 불려도 같은 일을 또 맡기지 않는다.
+    private var inFlight = Set<String>()
+    /// 빈 쪽으로 판정된 그림의 설명. 앞 스레드 전용.
+    private var blankDetails: [String: String] = [:]
+    /// 앞 쪽으로 올라가 '아래쪽부터' 보여 줄 때, 그림이 도착하면 그때 맨 아래로 옮긴다.
+    private var pendingLandAtBottom = false
+
+    private struct RenderedPage {
+        let image: UIImage
+        let cost: Int
+        let blankDetail: String?
+    }
+
+    private func renderKey(page: Int, available: CGSize, mode: PDFFitMode, night: Bool) -> String {
+        "\(available)|\(pagesFor(page: page, mode: mode).first ?? page)|\(mode.rawValue)|\(night)"
+    }
+
+    /// 쪽(또는 펼침면)을 화면에 올린다. 이미 그려 둔 것이면 바로, 아니면 뒷 큐에 맡기고
+    /// 도착하는 대로 올린다.
+    private func renderCurrentPage() {
+        guard let doc = document, view.bounds.width > 0 else { return }
+
+        // 포커스가 도구 모음 버튼 사이를 옮길 때마다 레이아웃이 다시 돌고,
+        // 그때마다 수천만 화소를 다시 그리고 있었다. 조건이 같으면 건너뛴다.
+        let available = view.bounds.size
+        let mode = fitMode
+        let isNight = night
+        let numbers = pagesFor(page: currentPage, mode: mode)
+        let key = renderKey(page: currentPage, available: available, mode: mode, night: isNight)
+        wanted.set(key)
+
+        if key == lastRenderKey, pageImage.image != nil {
+            if pendingLandAtBottom {
+                pendingLandAtBottom = false
+                scrollOffset = max(0, renderedPageHeight - view.bounds.height)
+            }
+            layoutPage()
+            updateStatus()
+            return
+        }
+        if let hit = pageCache.object(forKey: key as NSString) {
+            show(hit, key: key)
+            prefetchNext(doc: doc, available: available, mode: mode, isNight: isNight)
+            return
+        }
+        // 그림이 올 때까지 쪽 번호만 먼저 바꿔 둔다 (옛 그림은 그대로 보인다).
+        updateStatus()
+        guard !inFlight.contains(key) else { return }
+        startRender(key: key, numbers: numbers, available: available, mode: mode,
+                    isNight: isNight, doc: doc)
+    }
+
+    /// 다음 묶음을 미리 그려 둔다. 앞으로 넘기는 일이 대부분이라 다음 하나만 — 메모리 때문이다.
+    private func prefetchNext(doc: CGPDFDocument, available: CGSize, mode: PDFFitMode, isNight: Bool) {
+        let shown = pagesFor(page: currentPage, mode: mode)
+        let next = (shown.last ?? currentPage) + 1
+        guard next >= 1, next <= pageCount else { return }
+        let key = renderKey(page: next, available: available, mode: mode, night: isNight)
+        if key == lastRenderKey || inFlight.contains(key)
+            || pageCache.object(forKey: key as NSString) != nil { return }
+        startRender(key: key, numbers: pagesFor(page: next, mode: mode), available: available,
+                    mode: mode, isNight: isNight, doc: doc)
+    }
+
+    private func startRender(key: String, numbers: [Int], available: CGSize, mode: PDFFitMode,
+                             isNight: Bool, doc: CGPDFDocument) {
+        inFlight.insert(key)
+        let stampAtRequest = wanted.snapshot().stamp
+        let isWantedNow = wanted.snapshot().key == key
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            // 차례가 왔을 때 이미 필요 없어졌으면 그리지 않는다. 지금 보려던 그림은
+            // 그 키가 그대로일 때만, 미리 그려 두는 그림은 아무 요청도 새로 없을 때만 그린다.
+            let now = self.wanted.snapshot()
+            let stale = isWantedNow ? now.key != key : now.stamp != stampAtRequest
+            if stale {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.inFlight.remove(key)
+                    // 그 사이 이 그림(또는 다른 그림)이 필요해졌을 수 있다 — 지금 필요한 것을 다시 맡긴다.
+                    // 이미 올렸거나 그리는 중이면 아무 일도 하지 않으므로 되풀이되지 않는다.
+                    self.renderCurrentPage()
+                }
+                return
+            }
+            let result = self.renderSync(doc: doc, numbers: numbers, available: available,
+                                         mode: mode, isNight: isNight)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.inFlight.remove(key)
+                guard let result else {
+                    if self.wanted.snapshot().key == key {
+                        self.showPageProblem(L("이 쪽의 크기를 읽을 수 없습니다."))
+                    }
+                    return
+                }
+                self.pageCache.setObject(result.image, forKey: key as NSString, cost: result.cost)
+                self.blankDetails[key] = result.blankDetail
+                // 그 사이 다른 쪽으로 갔으면 올리지 않고 캐시에만 둔다.
+                if self.wanted.snapshot().key == key {
+                    self.show(result.image, key: key)
+                    self.prefetchNext(doc: doc, available: available, mode: mode, isNight: isNight)
+                }
+            }
+        }
+    }
+
+    /// 그려진 그림을 화면에 놓는다.
+    private func show(_ image: UIImage, key: String) {
+        pageImage.image = image
+        pageImage.backgroundColor = night ? ArgoPDFNight.paperColor : .white
+        lastRenderKey = key
+        renderedPageHeight = image.size.height
+        if pendingLandAtBottom {
+            // 앞 쪽으로 올라갈 때는 그 쪽의 아래쪽부터 보여 준다 — 읽던 흐름이 끊기지 않게.
+            pendingLandAtBottom = false
+            scrollOffset = max(0, renderedPageHeight - view.bounds.height)
+        }
+        layoutPage()
+        updateStatus()
+        if let detail = blankDetails[key] {
+            showPageProblem(L("이 쪽에서 그려진 것이 없습니다.\n")
+                            + L("원래 빈 쪽이거나, 이 기기가 그리지 못하는 내용입니다.\n\n")
+                            + detail)
+        } else {
+            hidePageProblem()
+        }
+    }
+
+    /// 쪽(또는 펼침면)을 화면 크기에 맞춰 그린다. **renderQueue 에서만 부른다.**
     ///
     /// UIGraphicsImageRenderer 로 간다. 뒤집기는 내가 한다 — UIKit 컨텍스트는
     /// 위에서 아래로, PDF 는 아래에서 위로 간다.
     ///
     /// /Rotate 가 걸린 쪽이 있으므로 변환은 getDrawingTransform 에서 받아온다 —
     /// 직접 계산하면 90도 돌아간 스캔 문서가 눕는다.
-    /// 마지막으로 그린 조건. 이게 그대로면 다시 그릴 이유가 없다.
-    private var lastRenderKey: String = ""
-
-    private func renderCurrentPage() {
-        guard let doc = document, view.bounds.width > 0 else { return }
-
-        // 포커스가 도구 모음 버튼 사이를 옮길 때마다 레이아웃이 다시 돌고,
-        // 그때마다 수천만 화소를 다시 그리고 있었다. 조건이 같으면 건너뛴다.
-        let key = "\(view.bounds.size)|\(currentPage)|\(fitMode.rawValue)|\(night)"
-        if key == lastRenderKey, pageImage.image != nil {
-            layoutPage()
-            return
-        }
-
-        let numbers = pagesForCurrentView()
+    private func renderSync(doc: CGPDFDocument, numbers: [Int], available: CGSize,
+                            mode: PDFFitMode, isNight: Bool) -> RenderedPage? {
         var pages: [(page: CGPDFPage, box: CGRect, raw: CGRect, boxKind: CGPDFBox, rotation: Int, number: Int)] = []
         for n in numbers {
             guard let page = doc.page(at: n) else { continue }
@@ -394,23 +552,19 @@ final class ArgoPDFReaderController: UIViewController {
             let shown = turned ? CGRect(x: 0, y: 0, width: box.height, height: box.width) : box
             pages.append((page, shown, box, kind, rotation, n))
         }
-        guard !pages.isEmpty else {
-            showPageProblem(L("이 쪽의 크기를 읽을 수 없습니다."))
-            return
-        }
+        guard !pages.isEmpty else { return nil }
 
         // 쪽들을 같은 높이로 맞춰 옆으로 늘어놓았을 때의 전체 가로세로비.
         // 가로로 늘어놓을 때는 높이를 맞추고 너비를 더한다. 세로로 쌓을 때는
         // 너비를 맞추고 높이를 더하므로 비가 뒤집힌다.
-        let stacked = fitMode == .twoPageStacked
+        let stacked = mode == .twoPageStacked
         let aspect: CGFloat = stacked
             ? 1 / pages.reduce(0) { $0 + $1.box.height / $1.box.width }
             : pages.reduce(0) { $0 + $1.box.width / $1.box.height }
-        let available = view.bounds.size
 
         // 점(point) 기준의 최종 크기.
         let size: CGSize
-        switch fitMode {
+        switch mode {
         case .fitWidth:
             let w = available.width
             size = CGSize(width: w, height: (w / aspect).rounded())
@@ -422,8 +576,8 @@ final class ArgoPDFReaderController: UIViewController {
             let h = min(available.height, available.width / aspect)
             size = CGSize(width: (h * aspect).rounded(), height: h.rounded())
         }
-        guard size.width >= 1, size.height >= 1 else { return }
-        ArgoDiag.log("render", "pages=\(numbers) fit=\(fitMode.rawValue) available=\(available) "
+        guard size.width >= 1, size.height >= 1 else { return nil }
+        ArgoDiag.log("render", "pages=\(numbers) fit=\(mode.rawValue) available=\(available) "
                              + "aspect=\(String(format: "%.3f", aspect)) size=\(size) "
                              + "renderScale=\(Self.renderScale(for: size))")
 
@@ -472,7 +626,7 @@ final class ArgoPDFReaderController: UIViewController {
             placed.append((item.page, slot, t, item.number))
         }
 
-        let image = UIGraphicsImageRenderer(size: size, format: format).image { rc in
+        let day = UIGraphicsImageRenderer(size: size, format: format).image { rc in
             let ctx = rc.cgContext
 
             // 종이를 먼저 깐다. PDF 는 배경을 그리지 않아 안 깔면 비어 보인다.
@@ -488,34 +642,28 @@ final class ArgoPDFReaderController: UIViewController {
             }
         }
 
-        if night {
+        let finalImage: UIImage
+        if isNight {
             let slots = placed.map { p -> ArgoPDFNight.Slot in
                 let rects = imageRects(page: p.page, number: p.number)
                     .map { $0.applying(p.transform) }
                 return ArgoPDFNight.Slot(frame: p.slot, images: rects)
             }
-            pageImage.image = ArgoPDFNight.render(day: image, slots: slots)
+            finalImage = ArgoPDFNight.render(day: day, slots: slots)
         } else {
-            pageImage.image = image
+            finalImage = day
         }
-        pageImage.backgroundColor = night ? ArgoPDFNight.paperColor : .white
-        lastRenderKey = key
-        renderedPageHeight = size.height
-        layoutPage()
-        updateStatus()
 
-        if Self.isBlank(image) {
+        var blankDetail: String?
+        if Self.isBlank(day) {
             let first = pages[0]
-            let detail = String(format: L("쪽 %.0f×%.0f · 회전 %d · %@ · 그린 크기 %.0f×%.0f @%.0fx"),
-                                first.box.width, first.box.height, first.rotation,
-                                first.boxKind == .cropBox ? "cropBox" : "mediaBox",
-                                size.width, size.height, format.scale)
-            showPageProblem(L("이 쪽에서 그려진 것이 없습니다.\n")
-                            + L("원래 빈 쪽이거나, 이 기기가 그리지 못하는 내용입니다.\n\n")
-                            + detail)
-        } else {
-            hidePageProblem()
+            blankDetail = String(format: L("쪽 %.0f×%.0f · 회전 %d · %@ · 그린 크기 %.0f×%.0f @%.0fx"),
+                                 first.box.width, first.box.height, first.rotation,
+                                 first.boxKind == .cropBox ? "cropBox" : "mediaBox",
+                                 size.width, size.height, format.scale)
         }
+        let cost = Int(size.width * format.scale * size.height * format.scale * 4)
+        return RenderedPage(image: finalImage, cost: cost, blankDetail: blankDetail)
     }
 
     /// 몇 배로 그릴지. 4K 화면에서는 두 배로 그려야 글자가 또렷하다.
@@ -774,21 +922,18 @@ final class ArgoPDFReaderController: UIViewController {
         guard page >= 1, page <= pageCount else { return }
         currentPage = page
         scrollOffset = 0
+        // 앞 쪽으로 올라갈 때는 그 쪽의 아래쪽부터 보여 준다 — 읽던 흐름이 끊기지 않게.
+        // 그림이 뒷 스레드에서 오므로, 도착했을 때 맨 아래로 옮기도록 표시만 해 둔다.
+        pendingLandAtBottom = landAtBottom
         renderCurrentPage()
-        if landAtBottom {
-            // 앞 쪽으로 올라갈 때는 그 쪽의 아래쪽부터 보여 준다 —
-            // 읽던 흐름이 끊기지 않게.
-            scrollOffset = max(0, renderedPageHeight - view.bounds.height)
-            layoutPage()
-            updateStatus()
-        }
     }
 
     @objc private func cycleFit() {
         fitMode = fitMode.next
         scrollOffset = 0
-        // 두 쪽으로 들어가면 지금 쪽이 든 펼침면의 왼쪽으로 맞춘다.
-        if fitMode.isSpread, currentPage > 1, currentPage % 2 == 1 {
+        // 두 쪽 묶음은 (1,2) (3,4) … 이다. 짝수 쪽이면 그 묶음의 왼쪽(홀수) 쪽으로 맞춘다.
+        // 전에는 홀수 쪽을 한 칸 뒤로 물려서, 3쪽에서 두 쪽 보기로 바꾸면 (1,2) 로 튀었다.
+        if fitMode.isSpread, currentPage > 1, currentPage % 2 == 0 {
             currentPage -= 1
         }
         UserDefaults.settings.set(fitMode.rawValue, forKey: "pdfFitMode")

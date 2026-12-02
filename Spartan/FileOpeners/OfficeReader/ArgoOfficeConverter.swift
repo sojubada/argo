@@ -32,16 +32,24 @@ enum ArgoOfficeConverter {
     /// 같은 길로 그립니다.
     ///
     /// 발표 문서는 새 렌더러(SVG 경로)가 그립니다. .ppt 도 같은 렌더러가 읽습니다.
-    static let handled: Set<String> = ["docx", "doc", "pptx", "pptm", "ppsx", "ppt", "pps", "xlsx", "xls", "hwp", "hwpx"]
+    static let handled: Set<String> = ["docx", "doc", "pptx", "pptm", "ppsx", "ppt", "pps", "xlsx", "xlsm", "xls", "hwp", "hwpx"]
 
-    /// 직전 변환이 사용자에게 알릴 것을 남겼으면 그 한 줄. 없으면 nil.
+    /// 변환 결과: PDF 경로와, 사용자에게 알릴 한 줄(없으면 nil).
     ///
-    /// 레이아웃이 요청대로 못 간 경우에만 채워집니다 — 넓은 시트를 쪽으로
+    /// 알림은 레이아웃이 요청대로 못 간 경우에만 채워집니다 — 넓은 시트를 쪽으로
     /// 나눴다든지. 조용히 다르게 그리면 문서가 깨진 것으로 보입니다.
-    private(set) static var lastUserNotice: String?
+    /// 전역 변수 대신 결과로 돌려줘서, 변환이 겹쳐도 알림이 엇갈리지 않습니다.
+    struct Converted {
+        let pdfPath: String
+        let notice: String?
+    }
+
+    /// 변환해 둔 PDF 를 이만큼까지만 남긴다 (개수·용량). 넘으면 오래된 것부터 지운다.
+    private static let maxCachedPDFCount = 20
+    private static let maxCachedPDFBytes: Int64 = 400 * 1024 * 1024
 
     private static func readUserNotice() -> String? {
-        var scratch = [UInt8](repeating: 0, count: 512)
+        var scratch = [UInt8](repeating: 0, count: 1024)
         let n = scratch.withUnsafeMutableBufferPointer { raw -> Int in
             guard let base = raw.baseAddress else { return 0 }
             return argoconv_last_user_notice(base, raw.count)
@@ -65,12 +73,26 @@ enum ArgoOfficeConverter {
 
     // MARK: 변환
 
-    /// 문서를 PDF 로 바꾸고 그 파일 경로를 돌려줍니다.
+    /// 문서를 PDF 로 바꾸고 그 파일 경로와 알림을 돌려줍니다.
     ///
     /// 바이트로 주고받습니다. tvOS 의 std 는 파일 메타데이터 쪽이 아직
     /// 비어 있어서, 읽고 쓰는 일은 이쪽에서 합니다.
-    static func convertToPDF(at path: String) throws -> String {
+    ///
+    /// 같은 문서(경로·크기·수정 시각이 같고 글꼴 폴더도 그대로)를 다시 열면 전에 만든
+    /// PDF 를 그대로 씁니다 — 변환과 글꼴 준비를 통째로 건너뜁니다.
+    static func convert(at path: String) throws -> Converted {
         registerFonts()
+
+        let dest = cachedPDFPath(for: path)
+        let fm = FileManager.default
+        if let size = (try? fm.attributesOfItem(atPath: dest)[.size] as? NSNumber)?.int64Value, size > 0 {
+            // 쓴 순서(오래된 것부터 지우는 기준)를 갱신한다.
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: dest)
+            let notice = (try? String(contentsOfFile: noticePath(for: dest), encoding: .utf8))
+                .flatMap { $0.isEmpty ? nil : $0 }
+            ArgoDiag.log("convert", "\((path as NSString).lastPathComponent) 전에 변환한 PDF 재사용 (\(size)바이트)")
+            return Converted(pdfPath: dest, notice: notice)
+        }
 
         guard let input = FileManager.default.contents(atPath: path) else {
             throw Failure.unreadable
@@ -120,12 +142,17 @@ enum ArgoOfficeConverter {
             let shown = swaps.prefix(3).joined(separator: ", ") + (swaps.count > 3 ? LF(" 외 {0}개", swaps.count - 3) : "")
             notices.append(LF("없는 글꼴을 비슷한 글꼴로 그렸습니다: {0}", shown))
         }
-        lastUserNotice = notices.isEmpty ? nil : notices.joined(separator: "  ·  ")
+        let notice = notices.isEmpty ? nil : notices.joined(separator: "  ·  ")
 
         let pdf = Data(bytes: buffer, count: outLen)
-        let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-        let dest = NSTemporaryDirectory() + "/argo-\(name).pdf"
         try pdf.write(to: URL(fileURLWithPath: dest), options: .atomic)
+        // 알림은 PDF 옆에 적어 둔다 — 다시 열 때도 같은 알림이 뜨게.
+        if let notice {
+            try? notice.write(toFile: noticePath(for: dest), atomically: true, encoding: .utf8)
+        } else {
+            try? fm.removeItem(atPath: noticePath(for: dest))
+        }
+        pruneCachedPDFs(keeping: dest)
 
         // 변환기가 무엇을 봤는지도 같이 적습니다. 표가 안 보일 때 못 읽은
         // 것인지 못 그린 것인지 이 한 줄로 갈립니다.
@@ -140,6 +167,59 @@ enum ArgoOfficeConverter {
                                + LF("{0} → {1}바이트, ", input.count, outLen)
                                + String(format: L("%.2f초"), Date().timeIntervalSince(started))
                                + note)
-        return dest
+        return Converted(pdfPath: dest, notice: notice)
+    }
+
+    // MARK: 변환 결과 보관
+
+    private static func noticePath(for pdfPath: String) -> String {
+        (pdfPath as NSString).deletingPathExtension + ".notice"
+    }
+
+    /// 경로·크기·수정 시각·글꼴 폴더 상태·앱 빌드를 합친 FNV-1a 64비트 해시로 파일 이름을 만든다.
+    /// 이름만 쓰면 다른 폴더의 같은 이름 파일(또는 report.docx / report.xlsx)이 서로 덮어썼다.
+    /// 글꼴 폴더나 앱 빌드가 바뀌면 같은 문서도 다르게 그려질 수 있으므로 키에 넣는다.
+    private static func cachedPDFPath(for path: String) -> String {
+        let attrs = (try? FileManager.default.attributesOfItem(atPath: path)) ?? [:]
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let key = "\(path)|\(size)|\(Int64(mtime))|\(ArgoFontLibrary.stateStamp())|\(build)"
+
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        let hex = String(format: "%016llx", hash)
+        return (NSTemporaryDirectory() as NSString).appendingPathComponent("argo-\(hex).pdf")
+    }
+
+    /// 임시 폴더에 쌓인 변환 PDF 를 개수·용량 한도 안으로 줄인다. 방금 만든 것은 지우지 않는다.
+    private static func pruneCachedPDFs(keeping current: String) {
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: .skipsHiddenFiles) else { return }
+
+        struct Item { let url: URL; let date: Date; let size: Int64 }
+        var items: [Item] = urls
+            .filter { $0.lastPathComponent.hasPrefix("argo-") && $0.pathExtension == "pdf" }
+            .map { url in
+                let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                return Item(url: url, date: v?.contentModificationDate ?? .distantPast, size: Int64(v?.fileSize ?? 0))
+            }
+            .sorted { $0.date > $1.date }       // 새것이 앞
+
+        var total = items.reduce(Int64(0)) { $0 + $1.size }
+        while items.count > 1, items.count > maxCachedPDFCount || total > maxCachedPDFBytes {
+            guard let old = items.last, old.url.path != current else { break }
+            items.removeLast()
+            total -= old.size
+            try? fm.removeItem(at: old.url)
+            try? fm.removeItem(atPath: noticePath(for: old.url.path))
+        }
     }
 }

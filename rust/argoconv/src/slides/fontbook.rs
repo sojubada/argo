@@ -51,10 +51,10 @@ pub(crate) fn is_east_asian(c: char) -> bool {
 }
 
 impl FontBook {
-    pub fn new(fonts: &[Vec<u8>], aliases: &[(String, String)]) -> FontBook {
+    pub fn new(fonts: &[Arc<Vec<u8>>], aliases: &[(String, String)]) -> FontBook {
         let mut db = Database::new();
         for bytes in fonts {
-            db.load_font_data(bytes.clone());
+            db.load_font_source(usvg::fontdb::Source::Binary(bytes.clone()));
         }
         let mut faces = Vec::new();
         for info in db.faces() {

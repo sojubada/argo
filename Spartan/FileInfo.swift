@@ -138,7 +138,7 @@ class FileInfo {
     ]
 
     /// 영상·소리일 수 없는 확장자. AVAsset 으로 열어 볼 필요가 없다 (대용량 압축 파일 진입 시 부담).
-    private static let notMediaExtensions: Set<String> = ["zip","7z","rar","gz","tgz","bz2","xz","tar","iso","dmg","ipa","deb","pdf","docx","xlsx","pptx","hwp","hwpx","doc","xls","ppt","txt","json","plist","ttf","otf","ttc"]
+    private static let notMediaExtensions: Set<String> = ["zip","7z","rar","gz","tgz","bz2","xz","tar","iso","dmg","ipa","deb","pdf","docx","xlsx","xlsm","pptx","hwp","hwpx","doc","xls","ppt","txt","json","plist","ttf","otf","ttc"]
     class func isAudio(filePath: String) -> Bool {
         if notMediaExtensions.contains((filePath as NSString).pathExtension.lowercased()) { return false }
         let fileURL = URL(fileURLWithPath: filePath)
@@ -252,7 +252,7 @@ class func isOfficeDoc(filePath: String) -> Bool {
         let ext = (filePath as NSString).pathExtension.lowercased()
         let officeExtensions: Set<String> = [
             "doc", "docx",
-            "xls", "xlsx",
+            "xls", "xlsx", "xlsm",
             "ppt", "pptx", "pptm", "pps", "ppsx",
             "hwp", "hwpx"
         ]

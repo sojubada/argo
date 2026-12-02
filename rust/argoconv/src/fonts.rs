@@ -69,6 +69,12 @@ pub unsafe extern "C" fn argoconv_font_faces(
         return 0;
     }
     let bytes = slice::from_raw_parts(data, len);
+    // 손상된 글꼴 파일이 FFI 경계에서 앱을 죽이지 않게 한다 — 폴더의 아무 파일이나 읽는다.
+    let json = std::panic::catch_unwind(|| font_faces_json(bytes)).unwrap_or_else(|_| "[]".to_owned());
+    write_out(&json, out, cap)
+}
+
+fn font_faces_json(bytes: &[u8]) -> String {
     let count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1).min(64);
     let mut faces = Vec::new();
     for index in 0..count {
@@ -104,7 +110,7 @@ pub unsafe extern "C" fn argoconv_font_faces(
             face.is_monospaced(),
         ));
     }
-    write_out(&format!("[{}]", faces.join(",")), out, cap)
+    format!("[{}]", faces.join(","))
 }
 
 /// 유니코드가 아닌 한국어 이름표를 읽는다. 한컴·한양(HY) 옛 글꼴은 '한컴바탕'·'HY신명조' 같은

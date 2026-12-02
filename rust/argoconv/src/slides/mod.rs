@@ -317,6 +317,19 @@ pub(crate) fn convert_package(pkg: &Package) -> Result<Vec<u8>, String> {
         "슬라이드 {drawn}장 (그림 {}개, 못 그린 그림 {}개, 차트 {}개, 실패 {failed})",
         r.images, r.missing_images, r.charts
     ));
+    // 빠진 것이 있으면 화면에도 알린다. 로그에만 남기면 문서가 원래 그런 줄 안다.
+    if failed > 0 || r.missing_images > 0 {
+        let mut parts = Vec::new();
+        if failed > 0 {
+            parts.push(format!("그리지 못한 부분 {failed}곳"));
+        }
+        if r.missing_images > 0 {
+            parts.push(format!("읽지 못한 그림 {}개", r.missing_images));
+        }
+        if let Ok(mut slot) = crate::LAST_USER_NOTICE.lock() {
+            *slot = format!("일부가 빠졌습니다 — {}", parts.join(", "));
+        }
+    }
     out.finish().ok_or_else(|| "그린 쪽이 없다".to_owned())
 }
 

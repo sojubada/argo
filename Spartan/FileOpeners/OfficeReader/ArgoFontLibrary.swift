@@ -98,6 +98,10 @@ enum ArgoFontLibrary {
 
     private static var cached: [ArgoFontFace]?
 
+    /// 변환(뒷 스레드)과 설정 화면(앞 스레드)이 같은 캐시를 만진다. 한 번에 한 쪽만 들어가게 한다.
+    /// 재귀 락이라 prepare → allFaces → … 처럼 안에서 다시 불러도 막히지 않는다.
+    private static let lock = NSRecursiveLock()
+
     /// 폰트 폴더가 없으면 만든다. 무엇을 넣으면 되는지 적은 안내 파일도 둔다.
     static func ensureFolder() {
         let fm = FileManager.default
@@ -123,6 +127,8 @@ enum ArgoFontLibrary {
 
     /// 쓸 수 있는 글꼴 얼굴 전부. 사용자 폴더 → 앱에 든 것 → 기기 것 순서다.
     static func allFaces() -> [ArgoFontFace] {
+        lock.lock()
+        defer { lock.unlock() }
         // 앱을 켠 채로 글꼴을 넣어도 다음 문서부터 보이게. 폴더(와 바로 아래 폴더)의 수정 시각이
         // 바뀌었으면 다시 훑는다. 전에는 설정의 '다시 읽기' 를 누르거나 앱을 다시 켜야 했다.
         // (서명은 다시 훑은 '뒤' 에 잰다. 훑으면서 색인 파일을 쓰면 폴더 시각이 바뀌어,
@@ -146,6 +152,10 @@ enum ArgoFontLibrary {
             faces += readFaces(p)
         }
         cached = faces
+        // 얼굴 목록이 새로 만들어졌으니 이름 색인도 새로 만든다. 글꼴 파일 하나를 다른 것으로
+        // 바꿔 총 얼굴 수가 같아지면, 옛 색인이 그대로 남아 엉뚱한 얼굴을 가리켰다.
+        nameIndex = nil
+        indexedCount = -1
         lastSignature = folderSignature()
         let mine = faces.filter(isUserFace)
         // 오피스 문서(워드·엑셀·파워포인트)에는 TrueType 만 심을 수 있다. OTF 는 한글 문서에만 쓴다.
@@ -176,10 +186,25 @@ enum ArgoFontLibrary {
         return parts.joined(separator: "|")
     }
 
+    /// 변환 결과를 보관(캐시)할 때 키에 넣는 글꼴 상태. 폴더에 글꼴을 넣거나 빼면 값이 바뀐다.
+    static func stateStamp() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = allFaces()
+        var h: UInt64 = 14695981039346656037
+        for b in lastSignature.utf8 { h ^= UInt64(b); h = h &* 1099511628211 }
+        return String(format: "%016llx", h)
+    }
+
     /// 폴더 내용이 바뀌었을 수 있을 때. 다음에 allFaces 를 부르면 다시 훑는다.
     static func invalidate() {
+        lock.lock()
+        defer { lock.unlock() }
         cached = nil
         cachedRoots = nil
+        nameIndex = nil
+        indexedCount = -1
+        lastSignature = ""
     }
 
     private static let systemCandidates = [
@@ -229,8 +254,8 @@ enum ArgoFontLibrary {
                 if let e = index.files[path], e.size == size, e.modified == mod {
                     out += e.faces
                     faceCount += e.faces.count
-                    if e.faces.isEmpty { failed += 1 }
-                    logFontFile(rel, size: size, faces: e.faces)
+                    // 색인에 이미 있는 파일은 줄마다 다시 적지 않는다(수백 줄). 못 읽은 것만 남긴다.
+                    if e.faces.isEmpty { failed += 1; logFontFile(rel, size: size, faces: e.faces) }
                     continue
                 }
                 let faces = readFaces(path)
@@ -328,6 +353,8 @@ enum ArgoFontLibrary {
     /// 글꼴(또는 닮은 것)을 넣는다. 바꿔 넣은 것들을 사람이 읽을 줄로 돌려준다.
     @discardableResult
     static func prepare(for document: Data, consumer: Consumer) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
         argoconv_clear_fonts()
         let faces = allFaces()
 
@@ -476,6 +503,8 @@ enum ArgoFontLibrary {
     ]
 
     static func resolve(_ wanted: String, in faces: [ArgoFontFace], consumer: Consumer) -> Pick? {
+        lock.lock()
+        defer { lock.unlock() }
         ensureIndex(faces)
         let ok: (Int) -> Bool = { consumer == .hangul || faces[$0].ttf }
         guard faces.indices.contains(where: ok) else { return nil }

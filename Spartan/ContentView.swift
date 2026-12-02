@@ -872,9 +872,6 @@ struct ContentView: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .edgesIgnoringSafeArea(.all)
                         })
-                        .sheet(isPresented: $showSubView[38], content: {
-                            WebDocumentSwiftView(filePath: newViewFilePath, fileName: newViewFileName, isPresented: $showSubView[38])
-                        })
 
                 // 툴바를 하나의 포커스 구역으로 묶는다. 칸에서 좌우 끝으로 가면
                 // 더 갈 곳이 없어 포커스가 이 구역으로 올라온다.
@@ -1711,11 +1708,11 @@ struct ContentView: View {
         setRowLoading(path, true)
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let converted = try? ArgoOfficeConverter.convertToPDF(at: path)
+            let converted = try? ArgoOfficeConverter.convert(at: path)
             DispatchQueue.main.async {
                 isConvertingOffice = false
                 setRowLoading(path, false)
-                guard let pdf = converted else {
+                guard let result = converted else {
                     // 변환에 실패해도 웹 뷰어로 되돌리지 않습니다.
                     //
                     // 되돌림은 공격자가 고를 수 있는 길이었습니다 — 일부러
@@ -1726,9 +1723,9 @@ struct ContentView: View {
                     return
                 }
                 let vc = ArgoPDFReaderController()
-                vc.documentPath = pdf
+                vc.documentPath = result.pdfPath
                 // 변환기가 요청대로 못 간 것이 있으면 그 줄을 같이 넘깁니다.
-                vc.notice = ArgoOfficeConverter.lastUserNotice
+                vc.notice = result.notice
                 vc.onClose = { [weak vc] in vc?.dismiss(animated: true) }
                 presentReader(vc)
             }
@@ -1755,13 +1752,6 @@ struct ContentView: View {
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: L("확인"), style: .default))
         top.present(alert, animated: true)
-    }
-
-    private func presentWebOfficeReader(_ path: String) {
-        let vc = ArgoWebDocumentViewController()
-        vc.documentPath = path
-        vc.onClose = { [weak vc] in vc?.dismiss(animated: true) }
-        presentReader(vc)
     }
 
     /// 글·코드 편집기. 전체 화면으로 띄운다 — 시트로 띄우면 화면 가장자리가
