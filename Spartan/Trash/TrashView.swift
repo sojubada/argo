@@ -24,11 +24,21 @@ struct TrashView: View {
     @State private var statusMessage: String = ""
     @State private var confirmAction: TrashConfirmAction = .none
 
+    // 캐시 정리
+    @State private var showCleaner = false
+    @State private var scanning = false
+    @State private var cleaning = false
+    @State private var categories: [CacheCategory] = []
+    @State private var pickedCats: Set<String> = []
+    @State private var freeBytes: Int64 = ArgoStorage.freeBytes()
+
     var body: some View {
         VStack(spacing: 16) {
             headerView
 
-            if case .none = confirmAction {
+            if showCleaner {
+                cleanerPanel
+            } else if case .none = confirmAction {
                 if let entry = detailEntry {
                     detailPanel(for: entry)
                 } else {
@@ -48,6 +58,10 @@ struct TrashView: View {
         .padding(40)
         .onAppear {
             manager.reload()
+            freeBytes = ArgoStorage.freeBytes()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .argoStorageChanged)) { _ in
+            freeBytes = ArgoStorage.freeBytes()
         }
         .onExitCommand {
             handleExitCommand()
@@ -62,6 +76,11 @@ struct TrashView: View {
                 .font(.title2)
 
             Text("\(manager.entries.count) item(s) · \(formatBytes(manager.totalSize))")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            // 지운 파일은 휴지통에 있는 동안 용량을 차지한다. 비워야 남은 용량이 늘어난다.
+            Text(LF("남은 용량 {0} · 휴지통을 비우면 {1} 늘어납니다", formatBytes(freeBytes), formatBytes(manager.totalSize)))
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -138,6 +157,14 @@ struct TrashView: View {
                 }
                 .disabled(manager.entries.isEmpty)
 
+                // 캐시 정리
+                Button(action: {
+                    openCleaner()
+                }) {
+                    Image(systemName: "sparkles")
+                        .frame(width: 50, height: 50)
+                }
+
                 // 닫기
                 Button(action: {
                     onChanged?()
@@ -146,6 +173,108 @@ struct TrashView: View {
                     Image(systemName: "xmark")
                         .frame(width: 50, height: 50)
                 }
+            }
+        }
+    }
+
+    // MARK: - Cache Cleaner Panel
+
+    private var cleanerPanel: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(L("불필요한 캐시 정리"))
+                .font(.title3)
+            Text(L("다시 만들어지는 임시 파일·캐시·로그만 지웁니다. 문서·설정·앱 본체는 건드리지 않습니다."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if scanning {
+                Spacer()
+                Text(L("검색 중…")).font(.headline).foregroundColor(.secondary)
+                Spacer()
+            } else if categories.isEmpty {
+                Spacer()
+                Text(L("정리할 항목이 없습니다.")).font(.headline).foregroundColor(.secondary)
+                Spacer()
+            } else {
+                List(categories) { c in
+                    Button(action: {
+                        if pickedCats.contains(c.id) { pickedCats.remove(c.id) } else { pickedCats.insert(c.id) }
+                    }) {
+                        HStack(spacing: 16) {
+                            Image(systemName: pickedCats.contains(c.id) ? "checkmark.circle.fill" : "circle")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(c.title) · \(formatBytes(c.bytes)) (\(c.paths.count))")
+                                    .font(.headline)
+                                Text(c.detail)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(c.paths.isEmpty)
+                }
+            }
+
+            HStack(spacing: 24) {
+                Button(action: { runClean() }) {
+                    HStack {
+                        Image(systemName: "sparkles")
+                        Text(cleaning ? L("정리 중…") : LF("선택한 {0} 정리", formatBytes(selectedCatBytes)))
+                    }
+                }
+                .disabled(cleaning || scanning || pickedCats.isEmpty)
+
+                Button(action: { rescan() }) { Text(L("다시 검색")) }
+                    .disabled(cleaning || scanning)
+
+                Button(action: { showCleaner = false }) { Text(L("돌아가기")) }
+                    .disabled(cleaning)
+            }
+        }
+        .padding()
+    }
+
+    private var selectedCatBytes: Int64 {
+        categories.filter { pickedCats.contains($0.id) }.reduce(0) { $0 + $1.bytes }
+    }
+
+    private func openCleaner() {
+        detailEntry = nil
+        multiSelect = false
+        picked.removeAll()
+        confirmAction = .none
+        showCleaner = true
+        rescan()
+    }
+
+    private func rescan() {
+        guard !scanning else { return }
+        scanning = true
+        let orphans = manager.orphanItemPaths()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = CacheCleaner.scan(trashOrphans: orphans)
+            DispatchQueue.main.async {
+                categories = found
+                pickedCats = Set(found.filter { $0.defaultOn && !$0.paths.isEmpty }.map { $0.id })
+                scanning = false
+            }
+        }
+    }
+
+    private func runClean() {
+        let chosen = categories.filter { pickedCats.contains($0.id) }
+        guard !chosen.isEmpty, !cleaning else { return }
+        cleaning = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = CacheCleaner.clean(chosen)
+            DispatchQueue.main.async {
+                cleaning = false
+                statusMessage = LF("{0} 정리했습니다 (항목 {1}, 건너뜀 {2}, 실패 {3})",
+                                   formatBytes(r.freed), r.removed, r.skipped, r.failed)
+                manager.reload()
+                freeBytes = ArgoStorage.freeBytes()
+                onChanged?()
+                rescan()
             }
         }
     }
@@ -414,6 +543,10 @@ struct TrashView: View {
     }
 
     private func handleExitCommand() {
+        if showCleaner {
+            if !cleaning { showCleaner = false }
+            return
+        }
         if case .none = confirmAction {
             if detailEntry != nil {
                 detailEntry = nil

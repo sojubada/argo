@@ -172,12 +172,33 @@ final class TrashManager: ObservableObject {
         robustMkdir(Self.itemsRootPath)
     }
 
+    /// 색인을 읽지 못했으면 true. 이때는 잔여물 판정을 하지 않는다(지우면 복구 불가).
+    private var indexUnreadable = false
+
+    /// 색인에 없고 1분 넘게 놓인 items/<id> 폴더. 목록에 안 나오면서 용량만 차지하는 것.
+    func orphanItemPaths() -> [String] {
+        let indexed = loadIndexedEntries()
+        guard !indexUnreadable else { return [] }
+        let known = Set(indexed.map { $0.storedPath })
+        guard let ids = try? fileManager.contentsOfDirectory(atPath: Self.itemsRootPath) else { return [] }
+        var out: [String] = []
+        for id in ids {
+            let dir = (Self.itemsRootPath as NSString).appendingPathComponent(id)
+            if known.contains(where: { $0 == dir || $0.hasPrefix(dir + "/") }) { continue }
+            if let a = try? fileManager.attributesOfItem(atPath: dir),
+               let m = a[.modificationDate] as? Date, Date().timeIntervalSince(m) < 60 { continue }
+            out.append(dir)
+        }
+        return out
+    }
+
     func reload() {
         ensureDirectories()
         let indexed = loadIndexedEntries()
         let legacy = scanLegacyEntries()
         let combined = indexed + legacy
         entries = combined.sorted { $0.deletedAt > $1.deletedAt }
+        ArgoStorage.notifyChanged()
     }
 
     private func loadIndexedEntries() -> [TrashEntry] {
@@ -188,8 +209,17 @@ final class TrashManager: ObservableObject {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         guard let indexFile = try? decoder.decode(TrashIndexFile.self, from: data) else {
+            // 읽지 못한 색인을 다음 저장이 덮어쓰면 items 안의 항목이 목록에서 사라져
+            // 용량만 차지한다. 덮어쓰기 전에 한 번 따로 보관한다.
+            indexUnreadable = true
+            let bak = Self.trashRootPath + "/argo-trash-index.corrupt.json"
+            if !fileManager.fileExists(atPath: bak) {
+                try? data.write(to: URL(fileURLWithPath: bak))
+            }
+            ArgoDiag.log("trash", "error index decode failed bytes=\(data.count) backup=\(bak)")
             return []
         }
+        indexUnreadable = false
         return indexFile.entries.filter { fileManager.fileExists(atPath: $0.storedPath) || isSymbolicLink(atPath: $0.storedPath) }
     }
 

@@ -1570,18 +1570,7 @@ struct ContentView: View {
     }
 
     var freeSpaceBadge: some View {
-        let (value, unit) = freeSpace(path: "/")
-        return HStack(spacing: 8) {
-            Image(systemName: "internaldrive")
-            Text(String(format: "%.1f", value) + " " + unit)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-        }
-        .font(.system(size: 22, weight: .medium))
-        .foregroundColor(Theme.textSecondary)
-        .frame(width: 184, alignment: .trailing)
-        .padding(.trailing, 8)
-        .accessibilityLabel(NSLocalizedString("FREE_SPACE", comment: "E") + String(format: "%.2f", value) + " " + unit)
+        FreeSpaceBadgeView()
     }
 
     @ViewBuilder

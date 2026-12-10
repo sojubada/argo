@@ -38,6 +38,7 @@
 		0FCDBED9E88946C698FE7331 /* AirDropBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = F193AB4B4D65481DA47D1474 /* AirDropBridge.m */; };
 		824076D6CD59403AABEAC85E /* AirDropState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A07E270887FE401A955F6758 /* AirDropState.swift */; };
 		552E0935447148F38D7677CE /* PathSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F5ED9BB984043D88372ED41 /* PathSafety.swift */; };
+		CC0A00000000000000000001 /* CacheCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC0A00000000000000000002 /* CacheCleaner.swift */; };
 		DA1828535CF149EB8F458802 /* TrashView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA18BF4BF7916FCCFFCE1D54 /* TrashView.swift */; };
 		DA17BC1291B3AE25EB414735 /* WebDAVModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA17B64C5107F394BF7BE2B8 /* WebDAVModels.swift */; };
 		DA17B8E2F203D6193BAF75A7 /* WebDAVClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA1704A1BED4F852B009A51E /* WebDAVClient.swift */; };
@@ -161,6 +162,7 @@
 		D1A897F946C64304A153E65C /* AirDropBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AirDropBridge.h; sourceTree = "<group>"; };
 		A07E270887FE401A955F6758 /* AirDropState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirDropState.swift; sourceTree = "<group>"; };
 		4F5ED9BB984043D88372ED41 /* PathSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PathSafety.swift; sourceTree = "<group>"; };
+		CC0A00000000000000000002 /* CacheCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CacheCleaner.swift; sourceTree = "<group>"; };
 		DA18BF4BF7916FCCFFCE1D54 /* TrashView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrashView.swift; sourceTree = "<group>"; };
 		DA17B64C5107F394BF7BE2B8 /* WebDAVModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVModels.swift; sourceTree = "<group>"; };
 		DA1704A1BED4F852B009A51E /* WebDAVClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVClient.swift; sourceTree = "<group>"; };
@@ -362,6 +364,7 @@
 			children = (
 				DA1841A433A5C12931505747 /* TrashManager.swift */,
 				DA18BF4BF7916FCCFFCE1D54 /* TrashView.swift */,
+				CC0A00000000000000000002 /* CacheCleaner.swift */,
 			);
 			path = Trash;
 			sourceTree = "<group>";
@@ -733,6 +736,7 @@
 				824076D6CD59403AABEAC85E /* AirDropState.swift in Sources */,
 				552E0935447148F38D7677CE /* PathSafety.swift in Sources */,
 				DA1828535CF149EB8F458802 /* TrashView.swift in Sources */,
+				CC0A00000000000000000001 /* CacheCleaner.swift in Sources */,
 				DA17BC1291B3AE25EB414735 /* WebDAVModels.swift in Sources */,
 				DA17B8E2F203D6193BAF75A7 /* WebDAVClient.swift in Sources */,
 				A39D006E82424274B56DEB56 /* RemoteClients.swift in Sources */,
