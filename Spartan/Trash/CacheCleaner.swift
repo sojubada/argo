@@ -136,6 +136,7 @@ enum CacheCleaner {
         if let uuids = try? fm.contentsOfDirectory(atPath: appDataRoot) {
             for u in uuids {
                 let base = (appDataRoot as NSString).appendingPathComponent(u)
+                if isSwitchEmulatorContainer(base) { continue }
                 var any = false
                 for (sub, isTmp) in [("tmp", true), ("Library/Caches", false)] {
                     let dir = (base as NSString).appendingPathComponent(sub)
@@ -204,6 +205,44 @@ enum CacheCleaner {
         return total
     }
 
+    // MARK: - 보호(예외) — 닌텐도 스위치 에뮬레이터 자료
+
+    /// 롬·키·펌웨어는 되살릴 수 없는 사용자 자료다. 에뮬레이터 앱 컨테이너는 통째로 빼고,
+    /// 어느 분류에서든 이런 파일이 안에 든 항목은 지우지 않는다.
+    private static let protectedExt: Set<String> = ["nsp", "xci", "nsz", "xcz", "nca", "nro", "keys"]
+    private static let protectedNames: Set<String> = ["prod.keys", "title.keys", "console.keys"]
+
+    static func isSwitchEmulatorContainer(_ base: String) -> Bool {
+        let meta = (base as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+        if let d = NSDictionary(contentsOfFile: meta),
+           let id = (d["MCMMetadataIdentifier"] as? String)?.lowercased() {
+            if id.contains("melonx") || id.contains("ryujinx") || id.contains("stossy") { return true }
+        }
+        for sub in ["Documents", "Library", "Library/Application Support"] {
+            let dir = (base as NSString).appendingPathComponent(sub)
+            if let names = try? fm.contentsOfDirectory(atPath: dir),
+               names.contains(where: { let l = $0.lowercased(); return l.contains("ryujinx") || l.contains("melonx") }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 항목 안(또는 항목 자체)에 롬·키·펌웨어로 보이는 파일이 있으면 true.
+    static func containsProtected(_ path: String) -> Bool {
+        func hit(_ name: String) -> Bool {
+            let l = name.lowercased()
+            return protectedNames.contains(l) || protectedExt.contains((l as NSString).pathExtension)
+                || l.contains("ryujinx") || l.contains("melonx")
+        }
+        if hit((path as NSString).lastPathComponent) { return true }
+        guard let e = fm.enumerator(atPath: path) else { return false }
+        while let rel = e.nextObject() as? String {
+            if hit((rel as NSString).lastPathComponent) { return true }
+        }
+        return false
+    }
+
     // MARK: - 정리
 
     /// 고른 분류의 항목을 지운다. 백그라운드에서 부를 것.
@@ -219,6 +258,11 @@ enum CacheCleaner {
                 guard isAllowed(p, category: c.id) else {
                     cr.skipped += 1
                     ArgoDiag.log("cache", "[\(trace)] warn not-allowed \(p)")
+                    continue
+                }
+                if c.id != "argo-log", c.id != "argo-tmp", containsProtected(p) {
+                    cr.skipped += 1
+                    ArgoDiag.log("cache", "[\(trace)] warn protected-switch-data \(p)")
                     continue
                 }
                 if case .failure(let err) = FileGuard.authorize(action: "cachepurge", paths: [p], notifyOnBlock: false) {
