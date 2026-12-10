@@ -221,8 +221,9 @@ enum CacheCleaner {
                     ArgoDiag.log("cache", "[\(trace)] warn not-allowed \(p)")
                     continue
                 }
-                guard case .success = FileGuard.authorize(action: "cachepurge", paths: [p], notifyOnBlock: false) else {
+                if case .failure(let err) = FileGuard.authorize(action: "cachepurge", paths: [p], notifyOnBlock: false) {
                     cr.skipped += 1
+                    if cr.skipped <= 3 { ArgoDiag.log("cache", "[\(trace)] warn guard-blocked \(p) \(err)") }
                     continue
                 }
                 let s = size(of: p)
@@ -251,9 +252,16 @@ enum CacheCleaner {
     }
 
     /// 분류별 허용 위치. 목록이 어떻게 만들어졌든 여기를 못 넘으면 지우지 않는다.
+    /// `standardizingPath` 는 `/private/var` 를 `/var` 로 줄여 버린다. 허용 위치(상수)도
+    /// 같은 방식으로 줄여 비교해야 한다 — 비교를 어긋나게 해서 전부 '건너뜀' 이 된 적이 있다.
+    private static func norm(_ path: String) -> String {
+        (path as NSString).standardizingPath
+    }
+
     private static func isAllowed(_ path: String, category: String) -> Bool {
-        let p = (path as NSString).standardizingPath
+        let p = norm(path)
         if p.contains("/../") || p.hasSuffix("/..") { return false }
+        let items = norm(TrashManager.itemsRootPath), apps = norm(appDataRoot), logs = norm(logsRoot)
         switch category {
         case "argo-tmp":
             let n = (p as NSString).lastPathComponent
@@ -261,13 +269,13 @@ enum CacheCleaner {
         case "argo-log":
             return (p as NSString).lastPathComponent.hasSuffix(".log")
         case "trash-orphans":
-            return p.hasPrefix(TrashManager.itemsRootPath + "/")
+            return p.hasPrefix(items + "/")
         case "app-tmp":
-            return p.hasPrefix(appDataRoot + "/") && p.contains("/tmp/")
+            return p.hasPrefix(apps + "/") && p.contains("/tmp/")
         case "app-cache":
-            return p.hasPrefix(appDataRoot + "/") && p.contains("/Library/Caches/")
+            return p.hasPrefix(apps + "/") && p.contains("/Library/Caches/")
         case "sys-log":
-            return p.hasPrefix(logsRoot + "/")
+            return p.hasPrefix(logs + "/")
         default:
             return false
         }
