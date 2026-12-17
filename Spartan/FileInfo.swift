@@ -7,6 +7,7 @@
 
 import Foundation
 import AVFoundation
+import ImageIO
 import libarchiveBridge
 import Zip
 
@@ -23,11 +24,23 @@ class FileInfo {
             return 8 //symlink
         } else if (isDirectory(filePath: file)) {
             return 0 //directory
-        } else if (isVideo(filePath: file)) { //video has to come first as otherwise video files detect as audio (since they are audio files as well)
+        }
+        // 폴더를 열 때 파일마다 이 함수가 돈다. 확장자로 알 수 있는 것은 내용을 읽지 않는다.
+        // 전에는 사진 한 장마다 AVAsset 두 번 + 이미지 전체 디코딩을 해서 사진 폴더 진입이 오래 멈췄다.
+        if let t = (try? fileManager.attributesOfItem(atPath: file))?[.type] as? FileAttributeType,
+           t != .typeRegular {
+            return 69 // FIFO·장치 파일 — 읽기 시작하면 멈출 수 있다
+        }
+        let ext = (file as NSString).pathExtension.lowercased()
+        if fastVideoExtensions.contains(ext) { return 2 }
+        if fastAudioExtensions.contains(ext) { return 1 }
+        if fastImageExtensions.contains(ext) { return 3 }
+        let skipMediaSniff = notMediaExtensions.contains(ext) || ArgoTextKind.textExtensions.contains(ext)
+        if (!skipMediaSniff && isVideo(filePath: file)) { //video has to come first as otherwise video files detect as audio (since they are audio files as well)
             return 2 //video file
-        } else if (isAudio(filePath: file)) {
+        } else if (!skipMediaSniff && isAudio(filePath: file)) {
             return 1 //audio file
-        } else if (isImage(filePath: file)) {
+        } else if (!skipMediaSniff && isImage(filePath: file)) {
             return 3 //image
         } else if (isPlist(filePath: file) != 0) {
             return isPlist(filePath: file)
@@ -68,64 +81,6 @@ class FileInfo {
         }
     }
     
-    class func yandereDevFileType2(file: String) -> Double {
-        //this is my attempt to make filetypes faster.
-        //however, it's slower!
-        //how wonderful
-        var filetype: Double = 69
-        var checkingComplete = [false, false, false, false]
-        
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.01) {
-            if (isSymlink(filePath: file)) {
-                filetype = 8 //symlink
-            } else if (isDirectory(filePath: file)) {
-                filetype = 0 //directory
-            } //symlinks detect as directories so symlink check first
-            checkingComplete[0] = true
-        } //they're split out into groups where order matters. symlink has to come before directory, video has to come before audio, etc.
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) {
-            if (isVideo(filePath: file)) { //video has to come first as otherwise video files detect as audio (since they are audio files as well)
-                filetype = 2 //video file
-            } else if (isAudio(filePath: file)) {
-                filetype = 1 //audio file
-            } else if (isImage(filePath: file)) {
-                filetype = 3 //image
-            }
-            checkingComplete[1] = true
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) {
-            if (doesFileHaveFileExtension(filePath: file, extensions: [".dmg"])) {
-                filetype = 13 //dmg
-            } else if (doesFileHaveFileExtension(filePath: file, extensions: [".svg"])) {
-                filetype = 12 //svg
-            } else if (doesFileHaveFileExtension(filePath: file, extensions: [".ttf", ".otf", ".ttc", ".pfb", ".pfa"])) {
-                filetype = 11 //a font (badly)
-            } else if (doesFileHaveFileExtension(filePath: file, extensions: [".zip", ".cbz"])) {
-                filetype = 6 //archive
-            } else if (doesFileHaveFileExtension(filePath: file, extensions: [".deb"])) {
-                filetype = 9 //deb
-            }
-            checkingComplete[2] = true
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) {
-            if (isPlist(filePath: file) != 0) {
-                filetype = isPlist(filePath: file)
-                //5.1 = xml plist
-                //5.9 = bplist
-            } else if (isHTML(filePath: file)) {
-                filetype = 14 //html
-            } else if(isCar(filePath: file)) {
-                filetype = 10 //asset catalog
-            } else if (fileManager.isExecutableFile(atPath: file)) { //executables detect as utf32 lol
-                filetype = 7 //executable
-            } else if (isText(filePath: file)) { //these must be flipped because otherwise xml plist detects as text
-                filetype = 4 //text file
-            }
-            checkingComplete[3] = true
-        }
-        while filetype == 69 { } //wait for checking to finish
-        return filetype
-    }
     class func isDirectory(filePath: String) -> Bool {
         var isDirectory: ObjCBool = false
         FileManager.default.fileExists(atPath: filePath, isDirectory: &isDirectory)
@@ -138,6 +93,9 @@ class FileInfo {
     ]
 
     /// 영상·소리일 수 없는 확장자. AVAsset 으로 열어 볼 필요가 없다 (대용량 압축 파일 진입 시 부담).
+    private static let fastVideoExtensions: Set<String> = ["mp4", "m4v", "mov"]
+    private static let fastAudioExtensions: Set<String> = ["mp3", "m4a", "aac", "wav", "aiff", "aif", "flac", "caf"]
+    private static let fastImageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "tif", "tiff", "webp"]
     private static let notMediaExtensions: Set<String> = ["zip","7z","rar","gz","tgz","bz2","xz","tar","iso","dmg","ipa","deb","pdf","docx","xlsx","xlsm","pptx","hwp","hwpx","doc","xls","ppt","txt","json","plist","ttf","otf","ttc"]
     class func isAudio(filePath: String) -> Bool {
         if notMediaExtensions.contains((filePath as NSString).pathExtension.lowercased()) { return false }
@@ -166,10 +124,16 @@ class FileInfo {
             return false
         }
     
-        if let image = UIImage(contentsOfFile: filePath) {
-            return image.size.width > 0 && image.size.height > 0
+        // 머리만 읽어 크기를 본다. UIImage 는 그림 전체를 풀어 메모리에 올린다.
+        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: filePath) as CFURL, opts),
+              CGImageSourceGetCount(src) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any] else {
+            return false
         }
-        return false
+        let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        return w > 0 && h > 0
     }
     class func isText(filePath: String) -> Bool {
         // 앞부분만 본다. 전에는 파일을 통째로 읽어 판정해서, 큰 파일이 든

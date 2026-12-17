@@ -802,8 +802,7 @@ struct WebDAVBrowserView: View {
 
     /// 이름을 로컬 경로 한 칸으로 쓸 수 있게(서버가 준 이름이 '..' 이나 '/' 를 품어도 받는 곳 밖으로 못 나가게).
     private func safeName(_ n: String) -> String {
-        let s = n.replacingOccurrences(of: "/", with: "_")
-        return (s.isEmpty || s == "." || s == "..") ? "_" : s
+        ArgoSafeName.component(n)
     }
 
     /// 고른 것을 펼친다: 파일 목록(상대 폴더 포함)과 만들 폴더 목록. 너무 크면 nil.
@@ -1075,7 +1074,7 @@ struct WebDAVBrowserView: View {
     // MARK: Transfers
 
     private func localTarget(for item: WebDAVItem) -> String {
-        return (destination as NSString).appendingPathComponent(item.name)
+        return (destination as NSString).appendingPathComponent(ArgoSafeName.component(item.name))
     }
 
     private func download(_ item: WebDAVItem, to target: String,

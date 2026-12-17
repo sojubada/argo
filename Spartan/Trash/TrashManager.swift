@@ -147,21 +147,29 @@ final class TrashManager: ObservableObject {
             }
         }
 
-        // 3차 시도: 복사 후 원본 삭제 (단, 심볼릭 링크가 아닐 때만)
+        // 3차 시도: 복사 후 원본 삭제 (단, 심볼릭 링크가 아닐 때만).
+        //
+        // 원본은 '사본이 끝까지 다 만들어졌을 때만' 지운다. 전에는 복사가 중간에
+        // 실패해도 목적지가 '있기만 하면' 원본을 지워서, 읽지 못한 하위 항목이 있던
+        // 폴더는 일부만 휴지통에 남고 나머지가 사라졌다.
         if !isSymbolicLink(atPath: normSrc) {
+            let srcBytes = PaneTransfer.treeSize(normSrc)
+            var copied = false
             do {
                 try fileManager.copyItem(atPath: normSrc, toPath: normDst)
-                if fileManager.fileExists(atPath: normDst) {
-                    robustRemove(normSrc)
-                    return !fileManager.fileExists(atPath: normSrc)
-                }
+                copied = true
             } catch {
-                RootHelperActs.cp(normSrc, normDst)
-                if fileManager.fileExists(atPath: normDst) {
-                    robustRemove(normSrc)
-                    return !fileManager.fileExists(atPath: normSrc)
-                }
+                let ns = error as NSError
+                ArgoDiag.log("trash", "warn copy-fallback failed domain=\(ns.domain) code=\(ns.code) msg=\(ns.localizedDescription)")
             }
+            let dstBytes = copied ? PaneTransfer.treeSize(normDst) : -1
+            if copied && dstBytes == srcBytes {
+                robustRemove(normSrc)
+                return !fileManager.fileExists(atPath: normSrc)
+            }
+            ArgoDiag.log("trash", "error copy-fallback incomplete src=\(srcBytes) dst=\(dstBytes) — 원본 유지")
+            robustRemove(normDst)
+            return false
         }
 
         return fileManager.fileExists(atPath: normDst)
@@ -208,6 +216,13 @@ final class TrashManager: ObservableObject {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
+        if (try? decoder.decode(TrashIndexFile.self, from: data)) == nil,
+           let bakData = try? Data(contentsOf: URL(fileURLWithPath: Self.indexFilePath + ".bak")),
+           let bak = try? decoder.decode(TrashIndexFile.self, from: bakData) {
+            ArgoDiag.log("trash", "warn index decode failed — .bak 사용 entries=\(bak.entries.count)")
+            indexUnreadable = false
+            return bak.entries.filter { fileManager.fileExists(atPath: $0.storedPath) || isSymbolicLink(atPath: $0.storedPath) }
+        }
         guard let indexFile = try? decoder.decode(TrashIndexFile.self, from: data) else {
             // 읽지 못한 색인을 다음 저장이 덮어쓰면 items 안의 항목이 목록에서 사라져
             // 용량만 차지한다. 덮어쓰기 전에 한 번 따로 보관한다.
@@ -232,7 +247,13 @@ final class TrashManager: ObservableObject {
         guard let data = try? encoder.encode(indexFile) else { return }
 
         do {
-            try data.write(to: URL(fileURLWithPath: Self.indexFilePath))
+            // 원자적으로 쓴다. 쓰는 도중 앱이 꺼지면 색인이 깨져 안의 항목이 전부
+            // '출처 불명' 이 됐다(휴지통 잔여물 167개·19.8GB 의 유력한 원인).
+            if fileManager.fileExists(atPath: Self.indexFilePath) {
+                try? fileManager.removeItem(atPath: Self.indexFilePath + ".bak")
+                try? fileManager.copyItem(atPath: Self.indexFilePath, toPath: Self.indexFilePath + ".bak")
+            }
+            try data.write(to: URL(fileURLWithPath: Self.indexFilePath), options: .atomic)
             return
         } catch {
             let sandboxTemp = (NSTemporaryDirectory() as NSString).appendingPathComponent("argo-trash-index.tmp")
@@ -257,7 +278,7 @@ final class TrashManager: ObservableObject {
         }
         var result: [TrashEntry] = []
         for name in names {
-            if name == "argo-trash-index.json" || name == "items" || name == "." || name == ".." {
+            if name.hasPrefix("argo-trash-index") || name == "items" || name == "." || name == ".." {
                 continue
             }
             let fullPath = "\(Self.trashRootPath)/\(name)"

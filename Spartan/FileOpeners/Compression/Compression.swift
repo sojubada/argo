@@ -275,26 +275,78 @@ class Compression {
             } catch {
                 throw CompressionError.archiveReadDataFailed
             }
-        case .zstd:
-            do {
-                try decompressZstdC(filePath: filePath, destination: destination)
-            } catch {
-                throw error
-            }
-        case .unknown:
-            throw CompressionError.incorrectCompressionType
         default:
-            do {
-                try decompressFileC(filePath: filePath, destination: destination)
-            } catch {
-                throw error
-            }
+            // tar·gz·bz2·xz·zst·7z·rar 등은 libarchive 가 형식을 스스로 알아낸다.
+            // 형식을 모르면 앞의 FileGuard 검사에서 이미 '열 수 없음' 으로 막힌다.
+            try extractWithLibarchive(filePath: filePath, destination: destination)
         }
     }
-    
+
+    /// libarchive 공식 예제(untar.c / archive_read_extract2) 방식의 풀기.
+    ///
+    /// 전에 쓰던 decompressFileC 는 항목마다 '목적지 폴더 자체' 를 파일로 열려 해서
+    /// tar 계열이 늘 실패했고, archive_read_data 가 항목 끝에서 0 을 돌려주는데
+    /// ARCHIVE_EOF(1) 만 기다려서 zst 는 끝없이 돌았다.
+    /// 이제 경로는 목적지 아래로만 붙이고, '..' 과 링크를 거친 쓰기는 libarchive 가 다시 막는다.
+    private class func laError(_ a: OpaquePointer) -> String {
+        guard let p = archive_error_string(a) else { return "-" }
+        return String(cString: p)
+    }
+
+    private class func extractWithLibarchive(filePath: String, destination: String) throws {
+        let trace = String(UUID().uuidString.prefix(8))
+        let t0 = Date()
+        guard let reader = archive_read_new() else { throw CompressionError.archiveReadHeaderFailed }
+        guard let writer = archive_write_disk_new() else {
+            archive_read_free(reader)
+            throw CompressionError.archiveWriteHeaderFailed
+        }
+        defer {
+            archive_read_close(reader); archive_read_free(reader)
+            archive_write_close(writer); archive_write_free(writer)
+        }
+        archive_read_support_filter_all(reader)
+        archive_read_support_format_all(reader)
+        // 권한(setuid 등)과 소유자는 옮기지 않는다. 시간만 살린다.
+        archive_write_disk_set_options(writer, ARCHIVE_EXTRACT_TIME
+                                       | ARCHIVE_EXTRACT_SECURE_NODOTDOT
+                                       | ARCHIVE_EXTRACT_SECURE_SYMLINKS)
+        archive_write_disk_set_standard_lookup(writer)
+
+        guard archive_read_open_filename(reader, filePath, 64 * 1024) == ARCHIVE_OK else {
+            ArgoDiag.log("compress", "[\(trace)] error open domain=libarchive code=\(archive_errno(reader)) msg=\(laError(reader))")
+            throw CompressionError.archiveReadHeaderFailed
+        }
+        var base = destination
+        while base.count > 1 && base.hasSuffix("/") { base.removeLast() }
+
+        var entry: OpaquePointer?
+        var count = 0, warns = 0
+        while true {
+            let r = archive_read_next_header(reader, &entry)
+            if r == ARCHIVE_EOF { break }
+            guard r >= ARCHIVE_WARN, let e = entry, let raw = archive_entry_pathname(e) else {
+                ArgoDiag.log("compress", "[\(trace)] error header n=\(count) code=\(r) msg=\(laError(reader))")
+                throw CompressionError.archiveReadHeaderFailed
+            }
+            archive_entry_set_pathname(e, base + "/" + String(cString: raw))
+            if let hl = archive_entry_hardlink(e) {
+                archive_entry_set_hardlink(e, base + "/" + String(cString: hl))
+            }
+            let w = archive_read_extract2(reader, e, writer)
+            if w < ARCHIVE_WARN {
+                ArgoDiag.log("compress", "[\(trace)] error extract n=\(count) code=\(w) msg=\(laError(writer))")
+                throw CompressionError.archiveWriteDataFailed
+            }
+            if w == ARCHIVE_WARN { warns += 1 }
+            count += 1
+        }
+        ArgoDiag.log("compress", "[\(trace)] extract done entries=\(count) warns=\(warns) \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+    }
+
     class func archiveType(filePath: String) -> CompressionType {
-        guard let data = fileManager.contents(atPath: filePath) else {
-            print("epoch fail")
+        // 머리 4바이트만 본다. 전에는 형식을 알려고 파일 전체를 메모리에 올렸다(수 GB 면 앱이 죽는다).
+        guard let data = FileInfo.headBytes(filePath, 8) else {
             return .unknown
         }
         let zip = Data(fromHexEncodedString: "504B")
@@ -309,9 +361,6 @@ class Compression {
         
         if data.count > 4 {
             let header = data.subdata(in: 0..<4)
-            for byte in header {
-                print(String(format: "%02X", byte), terminator: "")
-            }
             if header.subdata(in: 0..<2) == zip {
                 comp = .zip
             } else if FileInfo.isTar(filePath: filePath) {
@@ -443,53 +492,6 @@ class Compression {
         archive_write_free(archiveWriter)
     }
     
-    private class func decompressFileC(filePath: String, destination: String) throws {
-        let archiveReader = archive_read_new()
-        archive_read_support_filter_all(archiveReader)
-        archive_read_support_format_all(archiveReader)
-
-        let compressedFileURL = URL(fileURLWithPath: filePath)
-        guard archive_read_open_filename(archiveReader, compressedFileURL.path, Int(compressedFileURL.path.count + 1)) == ARCHIVE_OK else {
-            throw CompressionError.archiveReadHeaderFailed
-        }
-
-        while true {
-            var entry = archive_entry_new()
-            let readResult = archive_read_next_header(archiveReader, &entry)
-
-            if readResult == ARCHIVE_EOF {
-                break
-            } else if readResult != ARCHIVE_OK {
-                throw CompressionError.archiveReadHeaderFailed
-            }
-
-            let destinationURL = URL(fileURLWithPath: destination)
-            guard let destinationFile = fopen(destinationURL.path, "wb") else {
-                throw CompressionError.archiveReadHeaderFailed
-            }
-
-            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
-            defer { buffer.deallocate() }
-
-            while true {
-                let bytesRead = archive_read_data(archiveReader, buffer, 8192)
-
-                if bytesRead == ARCHIVE_EOF {
-                    break
-                } else if bytesRead < 0 {
-                    throw CompressionError.archiveReadDataFailed
-                }
-
-                fwrite(buffer, 1, bytesRead, destinationFile)
-            }
-
-            fclose(destinationFile)
-            archive_entry_free(entry)
-        }
-
-        archive_read_close(archiveReader)
-        archive_read_free(archiveReader)
-    }
 
     private class func compressZstdC(filePaths: [String], destination: String) throws {
         let archiveWriter = archive_write_new()
@@ -531,61 +533,4 @@ class Compression {
         archive_write_free(archiveWriter)
     }
     
-    private class func decompressZstdC(filePath: String, destination: String) throws {
-        let archiveReader = archive_read_new()
-        archive_read_support_filter_zstd(archiveReader)
-        archive_read_support_format_all(archiveReader)
-
-        let archiveURL = URL(fileURLWithPath: filePath)
-        guard archive_read_open_filename(archiveReader, archiveURL.path, Int(archiveURL.path.count + 1)) == ARCHIVE_OK else {
-            throw CompressionError.archiveReadHeaderFailed
-        }
-
-        while true {
-            var entry = archive_entry_new()
-            let readResult = archive_read_next_header(archiveReader, &entry)
-
-            if readResult == ARCHIVE_EOF {
-                break
-            } else if readResult != ARCHIVE_OK {
-                throw CompressionError.archiveReadHeaderFailed
-            }
-
-            let entryPathname = String(cString: archive_entry_pathname(entry))
-            let destinationFilePath = (destination as NSString).appendingPathComponent(entryPathname)
-
-            let destinationFileURL = URL(fileURLWithPath: destinationFilePath)
-            let destinationDirectoryURL = destinationFileURL.deletingLastPathComponent()
-            do {
-                try FileManager.default.createDirectory(at: destinationDirectoryURL, withIntermediateDirectories: true)
-            } catch {
-                throw CompressionError.archiveWriteDataFailed
-            }
-
-            guard let destinationFile = fopen(destinationFileURL.path, "wb") else {
-                throw CompressionError.archiveReadHeaderFailed
-            }
-
-            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
-            defer { buffer.deallocate() }
-
-            while true {
-                let bytesRead = archive_read_data(archiveReader, buffer, 8192)
-
-                if bytesRead == ARCHIVE_EOF {
-                    break
-                } else if bytesRead < 0 {
-                    throw CompressionError.archiveReadDataFailed
-                }
-
-                fwrite(buffer, 1, bytesRead, destinationFile)
-            }
-
-            fclose(destinationFile)
-            archive_entry_free(entry)
-        }
-
-        archive_read_close(archiveReader)
-        archive_read_free(archiveReader)
-    }
 }

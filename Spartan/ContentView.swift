@@ -1798,11 +1798,15 @@ struct ContentView: View {
         if(isDirectPath) {
             fileToCheck = [""]
         }
+        // 목록이 그사이 다시 읽혀 줄 수가 줄었으면(다른 칸에서 지움 등) 낡은 번호로 들어올 수 있다.
+        guard masterFiles.indices.contains(index), fileToCheck.indices.contains(index) else {
+            ArgoDiag.log("pane", "warn stale index=\(index) count=\(masterFiles.count)")
+            return
+        }
     
         if (multiSelect) {
             if(masterFiles[index].isSelected){
-                let searchedIndex = multiSelectFiles.firstIndex(of: masterFiles[index].name)
-                multiSelectFiles.remove(at: searchedIndex!)
+                multiSelectFiles.removeAll { $0 == masterFiles[index].name }
                 masterFiles[index].isSelected = false
             } else {
                 masterFiles[index].isSelected = true

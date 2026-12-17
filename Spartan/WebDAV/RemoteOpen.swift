@@ -47,8 +47,7 @@ enum ArgoRemoteCache {
     static func localPath(server: WebDAVServer, item: WebDAVItem) -> String {
         let dir = folder(server: server, remoteFolder: WebDAVClient.parent(of: item.path))
         // 서버가 준 이름에 / 가 섞여 있어도 보관함 밖으로 나가지 않게.
-        let safe = item.name.replacingOccurrences(of: "/", with: "_")
-        return (dir as NSString).appendingPathComponent(safe.isEmpty ? "file" : safe)
+        return (dir as NSString).appendingPathComponent(ArgoSafeName.component(item.name))
     }
 
     /// 이미 받은 것이 있고 크기가 같으면 다시 받지 않는다.

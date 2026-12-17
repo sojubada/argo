@@ -273,8 +273,16 @@ final class PaneTransfer: ObservableObject {
                 OperationLog.record(action: "COPY (pane)", path: source, destination: target)
                 return true
             } catch {
+                // copyItem 은 실패해도 반쯤 만든 사본을 남긴다. 그것을 '성공' 으로 세면 안 된다.
+                let ns = error as NSError
+                ArgoDiag.log("transfer", "warn copyItem failed domain=\(ns.domain) code=\(ns.code) msg=\(ns.localizedDescription)")
+                PaneTransfer.removePartial(target)
                 RootHelperActs.cp(source, target)
-                return fileManager.fileExists(atPath: target)
+                let want = PaneTransfer.treeSize(source), got = PaneTransfer.treeSize(target)
+                if fileManager.fileExists(atPath: target), got == want { return true }
+                ArgoDiag.log("transfer", "error copy incomplete src=\(want) dst=\(got)")
+                PaneTransfer.removePartial(target)
+                return false
             }
         }
     }

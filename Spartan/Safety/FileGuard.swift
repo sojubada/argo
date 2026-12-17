@@ -256,7 +256,9 @@ enum FileGuard {
         var readStatus = archive_read_next_header(archive, &entry)
         while readStatus == ARCHIVE_OK {
             guard let currentEntry = entry else {
+                // 다음 헤더로 넘어가지 않고 continue 하면 같은 자리에서 끝없이 돈다.
                 archive_read_data_skip(archive)
+                readStatus = archive_read_next_header(archive, &entry)
                 continue
             }
 

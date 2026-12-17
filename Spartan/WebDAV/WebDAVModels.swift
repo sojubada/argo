@@ -181,7 +181,7 @@ enum WebDAVCache {
     }
 
     static func localPath(for item: WebDAVItem) -> String {
-        return (directory as NSString).appendingPathComponent(item.name)
+        return (directory as NSString).appendingPathComponent(ArgoSafeName.component(item.name))
     }
 
     static func clear() {
@@ -209,5 +209,16 @@ enum WebDAVCache {
 extension UserDefaults {
     static var webdav: UserDefaults {
         return UserDefaults(suiteName: "com.sojubada.argo.webdav") ?? UserDefaults.standard
+    }
+}
+
+/// 서버가 준 이름을 로컬 경로 '한 칸' 으로만 쓰게 한다.
+/// 이름이 '..' 이거나 '/' 를 품으면 받는 폴더 밖(이 앱은 샌드박스 밖이다)에 쓸 수 있었다.
+enum ArgoSafeName {
+    static func component(_ n: String) -> String {
+        var s = n.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "\0", with: "")
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty || s == "." || s == ".." { return "_" }
+        return s
     }
 }
