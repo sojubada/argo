@@ -102,7 +102,9 @@ struct ContentView: View {
     @State var showWebDAV = false
 
     var directoryBinding: Binding<String> {
-        Binding(get: { pane.directory }, set: { pane.directory = $0 })
+        // 즐겨찾기·마운트·DMG 가 여기로 폴더를 바꾼다. navigate 를 거쳐야 뒤로 가기 기록과
+        // 커서 자리(방금 있던 곳)가 남는다.
+        Binding(get: { pane.directory }, set: { pane.navigate(to: $0) })
     }
 
     /// 받은 것이 놓일 곳. 미디어 폴더를 기본으로 둔다.
@@ -1036,8 +1038,7 @@ struct ContentView: View {
                     HStack {
                         VStack {
                             ContextMenuButtonTV(stringKey: "OPEN_DIRECTORY", action: {
-                                directory = directory + menuFile.name
-                                updateFiles()
+                                pane.enter(menuFile.name)
                                 showSubView[2] = false
                             })
                             

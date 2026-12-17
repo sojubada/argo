@@ -120,9 +120,11 @@ final class WebDAVClient: NSObject {
             // localizedCaseInsensitiveCompare 는 비교마다 ICU 를 돌려 수만 항목에서 수 초가 걸린다.
             // 이름을 소문자로 한 번만 바꿔 두고 단순 비교로 정렬한다(한글은 코드 순서 = 가나다 순).
             let keyed = items.map { ($0, $0.name.lowercased()) }
+            // 숫자는 수로 비교한다(1, 2, 10 — 전에는 글자 순이라 1, 10, 2 였다).
+            // .numeric 은 ICU 를 안 타는 NSString 비교라 수만 항목에서도 빠르다.
             items = keyed.sorted { l, r in
                 if l.0.isDirectory != r.0.isDirectory { return l.0.isDirectory }
-                return l.1 < r.1
+                return l.1.compare(r.1, options: [.numeric, .literal]) == .orderedAscending
             }.map { $0.0 }
             let ms: (Date, Date) -> Int = { Int($1.timeIntervalSince($0) * 1000) }
             ArgoDiag.log("webdav", "목록 \(items.count)개 · 응답 \(data.count / 1024)KB · 받기 \(ms(started, gotAt))ms · 해석 \(ms(gotAt, parsedAt))ms · 정렬 \(ms(parsedAt, Date()))ms · \(ArgoDiag.memoryText())")

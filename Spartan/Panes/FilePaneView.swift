@@ -202,16 +202,32 @@ struct FilePaneView: View {
     // MARK: - 목록
 
     private var list: some View {
-        List {
-            Button(action: onGoUp) {
-                HStack {
-                    Image(systemName: "arrowshape.turn.up.left")
-                    Text("..")
+        ScrollViewReader { proxy in
+            List {
+                Button(action: onGoUp) {
+                    HStack {
+                        Image(systemName: "arrowshape.turn.up.left")
+                        Text("..")
+                    }
+                }
+                // ".." 도 포커스 값(-1)을 갖게 한다. 그래야 ".." 를 눌러 올라갔을 때
+                // '포커스가 이 칸 안에 있다' 를 알고 방금 나온 폴더로 커서를 옮길 수 있다.
+                .focused($focusedRow, equals: -1)
+                .id(-1)
+
+                ForEach(model.masterFiles.indices, id: \.self) { index in
+                    row(index)
+                        .id(index)
                 }
             }
-
-            ForEach(model.masterFiles.indices, id: \.self) { index in
-                row(index)
+            .onChange(of: model.restoreToken) { _ in
+                let target = model.lastFocusedIndex ?? 0
+                guard !model.masterFiles.isEmpty else { return }
+                proxy.scrollTo(target, anchor: .center)
+                // 포커스가 이 칸 안에 있을 때만 옮긴다. 스크롤이 줄을 만든 다음에 옮겨야 붙는다.
+                if focusedRow != nil {
+                    DispatchQueue.main.async { focusedRow = target }
+                }
             }
         }
     }

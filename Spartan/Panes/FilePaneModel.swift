@@ -74,6 +74,13 @@ final class FilePaneModel: ObservableObject {
     /// 값이 바뀌면 이 칸의 목록으로 포커스를 옮긴다 (대상 폴더 고르기 시작 때).
     @Published var focusToken = 0
 
+    /// 폴더를 옮긴 뒤 커서를 둘 자리를 정했다는 신호. 뷰는 그 줄로 스크롤하고,
+    /// 포커스가 이 칸 안에 있을 때만 포커스도 옮긴다(반대 칸을 움직일 때 포커스를 뺏지 않게).
+    @Published var restoreToken = 0
+
+    /// 폴더별로 마지막에 커서가 있던 항목. 앞·뒤로 돌아왔을 때 그 자리로 간다.
+    private var focusMemory: [String: String] = [:]
+
     /// 이 칸에서 마지막으로 포커스가 올라갔던 줄의 **경로**.
     ///
     /// focusedIndex 는 포커스가 목록을 떠나면 nil 이 된다. 길게 눌러 메뉴가
@@ -397,10 +404,7 @@ final class FilePaneModel: ObservableObject {
             backStack.append(from)
             forwardStack.removeAll()
         }
-        directory = newPath
-        multiSelect = false
-        filter = ""
-        updateFiles()
+        switchDirectory(to: newPath, from: from)
     }
 
     func enter(_ name: String) {
@@ -421,15 +425,10 @@ final class FilePaneModel: ObservableObject {
     }
 
     func goBack() {
-        // 기록 중에 그 사이 지워졌거나 이름이 바뀐 폴더가 있으면 건너뛴다.
-        // 그대로 가면 없는 폴더의 빈 목록이 뜬다.
         while let previous = backStack.popLast() {
             guard Self.isFolder(previous) else { continue }
             forwardStack.append(directory)
-            directory = previous
-            multiSelect = false
-            filter = ""
-            updateFiles()
+            switchDirectory(to: previous, from: directory)
             return
         }
     }
@@ -438,12 +437,52 @@ final class FilePaneModel: ObservableObject {
         while let next = forwardStack.popLast() {
             guard Self.isFolder(next) else { continue }
             backStack.append(directory)
-            directory = next
-            multiSelect = false
-            filter = ""
-            updateFiles()
+            switchDirectory(to: next, from: directory)
             return
         }
+    }
+
+    /// 폴더를 바꾸는 유일한 자리. 떠나는 폴더의 커서 자리를 적어 두고,
+    /// 들어간 폴더에서 커서를 둘 줄을 정한다.
+    ///
+    /// 전에는 커서를 따로 정하지 않았다. 목록의 줄 번호가 폴더와 상관없이 같은
+    /// 번호로 남아, 위로·뒤로 가면 '방금 나온 폴더' 가 아니라 '같은 번째 줄' 에
+    /// 커서가 있었고, 화면 위 위치 표시도 옛 폴더의 항목을 가리켰다.
+    private func switchDirectory(to newPath: String, from: String) {
+        if let p = lastFocusedPath, Self.trim(p).hasPrefix(Self.trim(from) + "/") || Self.trim(from) == "" {
+            focusMemory[Self.trim(from)] = p
+        }
+        directory = newPath
+        multiSelect = false
+        filter = ""
+        updateFiles()
+        placeCursor(cameFrom: from)
+    }
+
+    private func placeCursor(cameFrom from: String) {
+        let here = Self.trim(directory)
+        let fromT = Self.trim(from)
+        var want: [String] = []
+        // 위(상위)로 왔으면: 방금 나온 폴더로 가는 첫 칸.
+        let prefix = here == "" ? "/" : here + "/"
+        if fromT.hasPrefix(prefix) {
+            let rest = fromT.dropFirst(prefix.count)
+            if let first = rest.split(separator: "/").first { want.append(prefix + first) }
+        }
+        // 전에 이 폴더에서 있던 자리.
+        if let mem = focusMemory[here] { want.append(Self.trim(mem)) }
+
+        let target = want.lazy.compactMap { w in self.masterFiles.first { Self.trim($0.fullPath) == w } }.first
+            ?? masterFiles.first
+        lastFocusedPath = target?.fullPath
+        restoreToken += 1
+        ArgoDiag.log("pane", "cursor dir=\(here) from=\(fromT) row=\(lastFocusedIndex ?? -1) of=\(masterFiles.count)")
+    }
+
+    private static func trim(_ p: String) -> String {
+        var t = p
+        while t.count > 1 && t.hasSuffix("/") { t.removeLast() }
+        return t == "/" ? "" : t
     }
 
     private static func isFolder(_ path: String) -> Bool {
