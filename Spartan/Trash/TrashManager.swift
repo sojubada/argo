@@ -153,7 +153,6 @@ final class TrashManager: ObservableObject {
         // 실패해도 목적지가 '있기만 하면' 원본을 지워서, 읽지 못한 하위 항목이 있던
         // 폴더는 일부만 휴지통에 남고 나머지가 사라졌다.
         if !isSymbolicLink(atPath: normSrc) {
-            let srcBytes = PaneTransfer.treeSize(normSrc)
             var copied = false
             do {
                 try fileManager.copyItem(atPath: normSrc, toPath: normDst)
@@ -162,12 +161,11 @@ final class TrashManager: ObservableObject {
                 let ns = error as NSError
                 ArgoDiag.log("trash", "warn copy-fallback failed domain=\(ns.domain) code=\(ns.code) msg=\(ns.localizedDescription)")
             }
-            let dstBytes = copied ? PaneTransfer.treeSize(normDst) : -1
-            if copied && dstBytes == srcBytes {
+            if copied && PaneTransfer.isCompleteCopy(source: normSrc, copy: normDst) {
                 robustRemove(normSrc)
                 return !fileManager.fileExists(atPath: normSrc)
             }
-            ArgoDiag.log("trash", "error copy-fallback incomplete src=\(srcBytes) dst=\(dstBytes) — 원본 유지")
+            ArgoDiag.log("trash", "error copy-fallback incomplete — 원본 유지")
             robustRemove(normDst)
             return false
         }

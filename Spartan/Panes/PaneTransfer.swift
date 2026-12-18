@@ -278,9 +278,9 @@ final class PaneTransfer: ObservableObject {
                 ArgoDiag.log("transfer", "warn copyItem failed domain=\(ns.domain) code=\(ns.code) msg=\(ns.localizedDescription)")
                 PaneTransfer.removePartial(target)
                 RootHelperActs.cp(source, target)
-                let want = PaneTransfer.treeSize(source), got = PaneTransfer.treeSize(target)
-                if fileManager.fileExists(atPath: target), got == want { return true }
-                ArgoDiag.log("transfer", "error copy incomplete src=\(want) dst=\(got)")
+                if fileManager.fileExists(atPath: target),
+                   PaneTransfer.isCompleteCopy(source: source, copy: target) { return true }
+                ArgoDiag.log("transfer", "error copy incomplete — 사본 제거")
                 PaneTransfer.removePartial(target)
                 return false
             }
@@ -390,6 +390,40 @@ final class PaneTransfer: ObservableObject {
             }
         }
         return sum
+    }
+
+    /// 사본이 원본과 같은지 본다: 바이트·항목 수가 같고, 원본을 끝까지 읽었을 것.
+    /// 크기만 비교하면 읽지 못한 하위 폴더가 양쪽에서 0 으로 세어져 '같다' 가 됐다
+    /// (그 상태로 원본을 지우면 읽지 못한 폴더가 사라진다).
+    static func isCompleteCopy(source: String, copy: String) -> Bool {
+        let a = treeStats(source), b = treeStats(copy)
+        let ok = a.errors == 0 && b.errors == 0 && a.bytes == b.bytes && a.items == b.items
+        if !ok {
+            ArgoDiag.log("transfer", "warn verify src=\(a.bytes)/\(a.items)/err\(a.errors) dst=\(b.bytes)/\(b.items)/err\(b.errors)")
+        }
+        return ok
+    }
+
+    static func treeStats(_ path: String) -> (bytes: Int64, items: Int, errors: Int) {
+        guard let attrs = try? fileManager.attributesOfItem(atPath: path) else { return (0, 0, 1) }
+        let type = attrs[.type] as? FileAttributeType
+        if type != .typeDirectory {
+            return ((attrs[.size] as? NSNumber)?.int64Value ?? 0, 1, 0)
+        }
+        var bytes: Int64 = 0, items = 0, errors = 0
+        let walker = fileManager.enumerator(at: URL(fileURLWithPath: path),
+                                            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                            options: [], errorHandler: { _, _ in errors += 1; return true })
+        while let url = walker?.nextObject() as? URL {
+            autoreleasepool {
+                items += 1
+                if let v = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                   v.isRegularFile == true {
+                    bytes += Int64(v.fileSize ?? 0)
+                }
+            }
+        }
+        return (bytes, items, errors)
     }
 
     /// 'name.txt' 가 있으면 'name 2.txt' 를 만든다.
