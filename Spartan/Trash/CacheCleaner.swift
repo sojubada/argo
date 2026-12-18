@@ -116,10 +116,7 @@ enum CacheCleaner {
 
         // 2. Argo 기록(로그)
         var logs: [String] = []
-        for p in [ArgoDiag.logPath, OperationLog.logPath] where fm.fileExists(atPath: p) { logs.append(p) }
-        let docsLog = ((NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first ?? "") as NSString)
-            .appendingPathComponent(OperationLog.fileName)
-        if fm.fileExists(atPath: docsLog), !logs.contains(docsLog) { logs.append(docsLog) }
+        for p in argoLogPaths() where fm.fileExists(atPath: p) && !logs.contains(p) { logs.append(p) }
         out.append(make("argo-log", L("Argo 기록(로그)"),
                         L("진단 기록과 작업 기록. 문제를 보고할 때 필요하면 지우기 전에 확인하세요."),
                         logs, on: true))
@@ -296,6 +293,13 @@ enum CacheCleaner {
     }
 
     /// 분류별 허용 위치. 목록이 어떻게 만들어졌든 여기를 못 넘으면 지우지 않는다.
+    /// Argo 가 직접 쓰는 로그 파일들. 검색과 허용 검사가 같은 목록을 쓴다.
+    private static func argoLogPaths() -> [String] {
+        let docsLog = ((NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first ?? "") as NSString)
+            .appendingPathComponent(OperationLog.fileName)
+        return [ArgoDiag.logPath, OperationLog.logPath, docsLog]
+    }
+
     /// `standardizingPath` 는 `/private/var` 를 `/var` 로 줄여 버린다. 허용 위치(상수)도
     /// 같은 방식으로 줄여 비교해야 한다 — 비교를 어긋나게 해서 전부 '건너뜀' 이 된 적이 있다.
     private static func norm(_ path: String) -> String {
@@ -306,18 +310,24 @@ enum CacheCleaner {
         let p = norm(path)
         if p.contains("/../") || p.hasSuffix("/..") { return false }
         let items = norm(TrashManager.itemsRootPath), apps = norm(appDataRoot), logs = norm(logsRoot)
+        // 앱 컨테이너 안에서의 위치. [UUID, tmp, 이름] 또는 [UUID, Library, Caches, 이름] 만 허용한다.
+        // contains("/tmp/") 로 보면 Documents/tmp/… 같은 사용자 자료도 통과했다.
+        let rel: [Substring] = p.hasPrefix(apps + "/") ? p.dropFirst(apps.count + 1).split(separator: "/") : []
         switch category {
         case "argo-tmp":
+            // 임시 폴더 바로 아래의 Argo 이름만. 이름만 보면 기기 어디의 argo-*.zip 도 통과했다.
             let n = (p as NSString).lastPathComponent
-            return n.hasPrefix("argo-") || n == "ArgoRemote"
+            return (p as NSString).deletingLastPathComponent == norm(NSTemporaryDirectory())
+                && (n.hasPrefix("argo-") || n == "ArgoRemote")
         case "argo-log":
-            return (p as NSString).lastPathComponent.hasSuffix(".log")
+            // Argo 가 쓰는 로그 파일 그 자체만. 이름이 .log 인 아무 파일이 아니다.
+            return argoLogPaths().map(norm).contains(p)
         case "trash-orphans":
             return p.hasPrefix(items + "/")
         case "app-tmp":
-            return p.hasPrefix(apps + "/") && p.contains("/tmp/")
+            return rel.count == 3 && rel[1] == "tmp"
         case "app-cache":
-            return p.hasPrefix(apps + "/") && p.contains("/Library/Caches/")
+            return rel.count == 4 && rel[1] == "Library" && rel[2] == "Caches"
         case "sys-log":
             return p.hasPrefix(logs + "/")
         default:

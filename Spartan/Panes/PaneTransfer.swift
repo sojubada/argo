@@ -280,7 +280,7 @@ final class PaneTransfer: ObservableObject {
                 RootHelperActs.cp(source, target)
                 if fileManager.fileExists(atPath: target),
                    PaneTransfer.isCompleteCopy(source: source, copy: target) { return true }
-                ArgoDiag.log("transfer", "error copy incomplete — 사본 제거")
+                ArgoDiag.log("transfer", "error copy incomplete exists=\(fileManager.fileExists(atPath: target) ? 1 : 0) — 사본 제거")
                 PaneTransfer.removePartial(target)
                 return false
             }

@@ -165,7 +165,7 @@ final class TrashManager: ObservableObject {
                 robustRemove(normSrc)
                 return !fileManager.fileExists(atPath: normSrc)
             }
-            ArgoDiag.log("trash", "error copy-fallback incomplete — 원본 유지")
+            ArgoDiag.log("trash", "error copy-fallback incomplete copied=\(copied ? 1 : 0) — 원본 유지")
             robustRemove(normDst)
             return false
         }
@@ -185,12 +185,15 @@ final class TrashManager: ObservableObject {
     func orphanItemPaths() -> [String] {
         let indexed = loadIndexedEntries()
         guard !indexUnreadable else { return [] }
-        let known = Set(indexed.map { $0.storedPath })
+        // /var 와 /private/var 가 섞여도 같은 항목으로 보게 양쪽을 같은 방식으로 줄인다.
+        // 어긋나면 색인에 있는 정상 항목을 잔여물로 잘못 지운다.
+        let known = Set(indexed.map { ($0.storedPath as NSString).standardizingPath })
         guard let ids = try? fileManager.contentsOfDirectory(atPath: Self.itemsRootPath) else { return [] }
         var out: [String] = []
         for id in ids {
             let dir = (Self.itemsRootPath as NSString).appendingPathComponent(id)
-            if known.contains(where: { $0 == dir || $0.hasPrefix(dir + "/") }) { continue }
+            let normDir = (dir as NSString).standardizingPath
+            if known.contains(where: { $0 == normDir || $0.hasPrefix(normDir + "/") }) { continue }
             if let a = try? fileManager.attributesOfItem(atPath: dir),
                let m = a[.modificationDate] as? Date, Date().timeIntervalSince(m) < 60 { continue }
             out.append(dir)
@@ -208,8 +211,15 @@ final class TrashManager: ObservableObject {
     }
 
     private func loadIndexedEntries() -> [TrashEntry] {
-        guard fileManager.fileExists(atPath: Self.indexFilePath),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: Self.indexFilePath)) else {
+        guard fileManager.fileExists(atPath: Self.indexFilePath) else {
+            indexUnreadable = false
+            return []
+        }
+        // 색인이 있는데 못 읽었으면(일시적 읽기 오류 등) '모른다' 로 둔다. 빈 목록으로 보면
+        // 잔여물 판정이 휴지통 전체를 지울 대상으로 잡는다.
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.indexFilePath)) else {
+            indexUnreadable = true
+            ArgoDiag.log("trash", "error index read failed exists=1")
             return []
         }
         let decoder = JSONDecoder()
